@@ -17,7 +17,7 @@ const canDelete = (ip: StaticIpEntry) => ['free', 'disabled'].includes(ip.status
 export function StaticIpDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (v: boolean) => void }) {
   const client = useQueryClient()
   const pool = useQuery({ queryKey: ['static-ips'], queryFn: getStaticIps, enabled: open, refetchInterval: open ? 3000 : false })
-  const credentials = useQuery({ queryKey: ['credentials'], queryFn: getCredentials, enabled: open })
+  const credentials = useQuery({ queryKey: ['credentials'], queryFn: () => getCredentials(), enabled: open })
   const [host, setHost] = useState(''), [port, setPort] = useState('3000')
   const [username, setUsername] = useState(''), [password, setPassword] = useState(''), [label, setLabel] = useState('')
   const [protocol, setProtocol] = useState<StaticIpInput['protocol']>('http')

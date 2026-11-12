@@ -629,6 +629,7 @@ impl MultiTokenManager {
         groups: Option<Vec<String>>,
         source_channel: Option<Option<String>>,
         metadata: Option<crate::kiro::model::credentials::CredentialMetadata>,
+        load_factor: Option<u32>,
     ) -> anyhow::Result<()> {
         let before = self.entries.lock().iter().find(|e| e.id==id)
             .map(|e| e.credentials.clone()).ok_or_else(|| anyhow::anyhow!("凭据不存在: {id}"))?;
@@ -659,6 +660,7 @@ impl MultiTokenManager {
             if let Some(g)=groups { candidate.groups=g.into_iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(); }
             if let Some(v)=source_channel { candidate.source_channel=v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()); }
             if let Some(v)=metadata { candidate.metadata=v; }
+            if let Some(value) = load_factor { candidate.load_factor = value.max(1); }
             candidate.proxy_url=next.proxy_url;
             candidate.proxy_username=next.proxy_username; candidate.proxy_password=next.proxy_password;
             if proxy_changed {
@@ -682,6 +684,7 @@ impl MultiTokenManager {
             entry.disabled=candidate.disabled;
             entry.disabled_reason=candidate.disabled_reason.as_deref().and_then(DisabledReason::from_str);
             entry.credentials=candidate;
+            if load_factor.is_some() { entry.current_weight = 0; }
         }
         if proxy_changed { self.invalidate_model_cache(id); }
         if !managed { self.persist_credentials()?; }
@@ -1028,7 +1031,7 @@ mod tests {
         let m=manager(None,vec![]);m.static_ip_import(vec![input("192.0.2.10"),input("192.0.2.11")]).unwrap();
         let first=m.insert_test_personal(account("first")).await.unwrap();let second=m.insert_test_personal(account("second")).await.unwrap();
         m.static_ip_bind(first,Some(1)).unwrap();
-        assert!(m.update_credential(second,None,Some(Some("socks5://x:y@192.0.2.10:4000".into())),None,None,None,None,None).is_err());
+        assert!(m.update_credential(second,None,Some(Some("socks5://x:y@192.0.2.10:4000".into())),None,None,None,None,None,None).is_err());
         m.static_ip_bind(first,Some(2)).unwrap();assert_eq!(m.static_ip_list().entries[0].status,"free");
         m.static_ip_bind(first,None).unwrap();let entries=m.entries.lock();let c=&entries.iter().find(|e|e.id==first).unwrap().credentials;
         assert!(c.proxy_url.is_none() && c.proxy_username.is_none() && c.proxy_password.is_none());
@@ -1075,7 +1078,7 @@ mod tests {
         m.static_ip_bind(id,None).unwrap();
         {
             let mut entries=m.entries.lock();let entry=entries.iter_mut().find(|e|e.id==id).unwrap();
-            entry.replace_refreshed_credentials(&source,source.clone());
+            entry.replace_refreshed_credentials(&source, &source).unwrap();
             assert!(entry.credentials.proxy_url.is_none());assert!(entry.credentials.proxy_password.is_none());
         }
         assert_eq!(m.static_ip_list().entries[0].status,"free");
@@ -1155,7 +1158,7 @@ async fn closing_type_releases_binding_and_blocks_manual_editor_and_import() {
     m.static_ip_config(None,Some(vec![])).unwrap();
     assert_eq!(m.static_ip_list().entries[0].status,"free");assert!(!m.clone_credential(id).unwrap().static_ip_required);
     assert!(m.static_ip_bind(id,Some(1)).is_err());
-    assert!(m.update_credential(id,None,Some(Some("192.0.2.10:3000".into())),None,None,None,None,None).is_err());
+    assert!(m.update_credential(id,None,Some(Some("192.0.2.10:3000".into())),None,None,None,None,None,None).is_err());
     assert!(m.prepare_static_ip(&mut account("new")).unwrap().is_none());
 }
 #[tokio::test(flavor="multi_thread")]
@@ -1217,7 +1220,7 @@ fn type_policy_cannot_change_during_an_import_reservation() {
     fn regression_switch_to_ordinary_proxy_preserves_new_auth() {
         let mut c=account("personal");c.id=Some(1);let m=manager(None,vec![c]);
         m.static_ip_import(vec![input("192.0.2.10")]).unwrap();m.static_ip_bind(1,Some(1)).unwrap();
-        m.update_credential(1,None,Some(Some("http://192.0.2.20:3000".into())),Some(Some("new-user".into())),Some(Some("new-password".into())),None,None,None).unwrap();
+        m.update_credential(1,None,Some(Some("http://192.0.2.20:3000".into())),Some(Some("new-user".into())),Some(Some("new-password".into())),None,None,None,None).unwrap();
         let c=m.clone_credential(1).unwrap();
         assert_eq!(c.proxy_url.as_deref(),Some("http://192.0.2.20:3000"));
         assert_eq!(c.proxy_username.as_deref(),Some("new-user"),"Explicit NEW proxy authentication must survive switching away from static inventory");
@@ -1299,14 +1302,14 @@ fn moving_to_ordinary_proxy_clears_only_old_auth_and_persists_explicit_values() 
     m.static_ip_import(vec![input("192.0.2.10")]).unwrap();
     for (username,password) in [(None,None),(Some(Some("new-user".into())),None),(None,Some(Some("new-password".into()))),(Some(None),Some(None)),(Some(Some("new-user".into())),Some(Some("new-password".into())))] {
         m.static_ip_bind(1,Some(1)).unwrap();
-        m.update_credential(1,None,Some(Some("http://192.0.2.20:3000".into())),username.clone(),password.clone(),None,None,None).unwrap();
+        m.update_credential(1,None,Some(Some("http://192.0.2.20:3000".into())),username.clone(),password.clone(),None,None,None,None).unwrap();
         let saved:Vec<KiroCredentials>=serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(saved[0].proxy_username,username.flatten());assert_eq!(saved[0].proxy_password,password.flatten());
         assert!(!saved[0].static_ip_required);assert_eq!(m.static_ip_list().entries[0].status,"free");
     }
     for url in [None,Some("direct".into())] {
         m.static_ip_bind(1,Some(1)).unwrap();
-        m.update_credential(1,None,Some(url),Some(Some("unused-user".into())),Some(Some("unused-password".into())),None,None,None).unwrap();
+        m.update_credential(1,None,Some(url),Some(Some("unused-user".into())),Some(Some("unused-password".into())),None,None,None,None).unwrap();
         let c=m.clone_credential(1).unwrap();assert!(c.proxy_username.is_none() && c.proxy_password.is_none());
     }
     std::fs::remove_dir_all(dir).unwrap();
@@ -1343,7 +1346,7 @@ async fn acceptance_metadata_edit_preserves_waiting_ip_guard() {
     m.set_disabled(first,false).unwrap();
     assert!(m.clone_credential(first).unwrap().static_ip_required);assert!(m.try_acquire_permit(first).is_none());
     // The real edit dialog always submits its unchanged, empty proxyUrl, even for a remark-only edit.
-    m.update_credential(first,None,Some(Some("".into())),None,None,None,Some(Some("edited remark".into())),None).unwrap();
+    m.update_credential(first,None,Some(Some("".into())),None,None,None,Some(Some("edited remark".into())),None,None).unwrap();
     m.reconcile_static_ips().unwrap();
     let c=m.clone_credential(first).unwrap();
     assert!(c.static_ip_required && m.try_acquire_permit(first).is_none(),"Saving a remark cleared the waiting guard and allowed direct/global traffic");
@@ -1387,7 +1390,7 @@ async fn waiting_ip_metadata_edits_persist_and_failed_writes_leave_state_unchang
     let first=m.insert_test_personal(account("first")).await.unwrap();m.set_disabled(first,true).unwrap();
     m.insert_test_personal(account("second")).await.unwrap();m.set_disabled(first,false).unwrap();
     for proxy_url in [None,Some(None),Some(Some("".into()))] {
-        m.update_credential(first,Some(Some("edited@example.invalid".into())),proxy_url,None,None,None,Some(Some("saved".into())),None).unwrap();
+        m.update_credential(first,Some(Some("edited@example.invalid".into())),proxy_url,None,None,None,Some(Some("saved".into())),None,None).unwrap();
         let saved:Vec<KiroCredentials>=serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         let reopened=manager(Some(path.clone()),saved);
         assert_eq!(reopened.static_ip_list().waiting_credential_ids,vec![first]);
@@ -1395,7 +1398,7 @@ async fn waiting_ip_metadata_edits_persist_and_failed_writes_leave_state_unchang
     }
     std::fs::remove_file(&path).unwrap();std::fs::create_dir(&path).unwrap();
     for proxy_url in [None,Some(None),Some(Some("".into()))] {
-        assert!(m.update_credential(first,Some(Some("not-saved@example.invalid".into())),proxy_url,None,None,None,None,None).is_err());
+        assert!(m.update_credential(first,Some(Some("not-saved@example.invalid".into())),proxy_url,None,None,None,None,None,None).is_err());
         let c=m.clone_credential(first).unwrap();assert!(c.static_ip_required);assert_eq!(c.email.as_deref(),Some("edited@example.invalid"));
         assert!(m.try_acquire_permit(first).is_none());
     }
@@ -1407,7 +1410,7 @@ async fn waiting_ip_explicit_proxy_changes_still_work() {
         let m=manager(None,vec![]);m.static_ip_import(vec![input("192.0.2.10")]).unwrap();m.static_ip_auto_assign(true).unwrap();
         let first=m.insert_test_personal(account("first")).await.unwrap();m.set_disabled(first,true).unwrap();
         m.insert_test_personal(account("second")).await.unwrap();m.set_disabled(first,false).unwrap();
-        m.update_credential(first,None,Some(Some(url.into())),Some(Some("new-user".into())),Some(Some("new-password".into())),None,None,None).unwrap();
+        m.update_credential(first,None,Some(Some(url.into())),Some(Some("new-user".into())),Some(Some("new-password".into())),None,None,None,None).unwrap();
         let c=m.clone_credential(first).unwrap();assert!(!c.static_ip_required);assert_eq!(c.proxy_url.as_deref(),Some(url));
         if url=="direct" {assert!(c.proxy_username.is_none() && c.proxy_password.is_none());}
         else {assert_eq!(c.proxy_username.as_deref(),Some("new-user"));assert_eq!(c.proxy_password.as_deref(),Some("new-password"));}
@@ -1421,7 +1424,7 @@ async fn regression_unchanged_proxy_metadata_edit_during_request_should_succeed(
     let id=m.insert_test_personal(account("first")).await.unwrap();
     let lease=m.static_ip_lease(id).unwrap();let permit=m.try_acquire_permit(id).unwrap();
     let c=m.clone_credential(id).unwrap();
-    let result=m.update_credential(id,Some(Some("edited@example.invalid".into())),Some(c.proxy_url.clone()),None,None,None,Some(Some("new remark".into())),None);
+    let result=m.update_credential(id,Some(Some("edited@example.invalid".into())),Some(c.proxy_url.clone()),None,None,None,Some(Some("new remark".into())),None,None);
     assert!(result.is_ok(),"No proxy change was requested, but metadata edit was rejected: {:?}",result.err());
     assert_eq!(m.clone_credential(id).unwrap().proxy_url,c.proxy_url);drop(permit);drop(lease);
 }
@@ -1430,7 +1433,7 @@ fn regression_legacy_enterprise_ordinary_proxy_metadata_edit_should_succeed() {
     let mut c=account("enterprise");c.id=Some(1);c.provider=Some("Enterprise".into());c.auth_method=Some("idc".into());
     c.proxy_url=Some("http://192.0.2.10:4000".into());c.proxy_username=Some("ordinary-user".into());c.proxy_password=Some("ordinary-pass".into());
     let m=manager(None,vec![c.clone()]);m.static_ips.lock().inventory.entries.push(input("192.0.2.10").into_entry(1).unwrap());
-    let result=m.update_credential(1,None,Some(c.proxy_url.clone()),None,None,None,Some(Some("new remark".into())),None);
+    let result=m.update_credential(1,None,Some(c.proxy_url.clone()),None,None,None,Some(Some("new remark".into())),None,None);
     assert!(result.is_ok(),"Preserved ordinary enterprise proxy must not block unrelated metadata edit: {:?}",result.err());
 }
 
@@ -1492,12 +1495,12 @@ async fn metadata_only_edit_is_atomic_and_real_proxy_change_stays_blocked() {
     let dir=temp_dir();let path=dir.join("credentials.json");let m=manager(Some(path.clone()),vec![]);
     m.static_ip_import(vec![input("192.0.2.10"),input("192.0.2.11")]).unwrap();m.static_ip_auto_assign(true).unwrap();
     let id=m.insert_test_personal(account("first")).await.unwrap();let lease=m.static_ip_lease(id).unwrap();let before=m.clone_credential(id).unwrap();
-    m.update_credential(id,None,Some(before.proxy_url.clone()),before.proxy_username.clone().map(Some),before.proxy_password.clone().map(Some),None,Some(Some("saved".into())),None).unwrap();
-    assert!(m.update_credential(id,None,Some(Some("http://192.0.2.11:3000".into())),None,None,None,None,None).is_err());
-    assert!(m.update_credential(id,None,Some(Some("direct".into())),None,None,None,None,None).is_err());
+    m.update_credential(id,None,Some(before.proxy_url.clone()),before.proxy_username.clone().map(Some),before.proxy_password.clone().map(Some),None,Some(Some("saved".into())),None,None).unwrap();
+    assert!(m.update_credential(id,None,Some(Some("http://192.0.2.11:3000".into())),None,None,None,None,None,None).is_err());
+    assert!(m.update_credential(id,None,Some(Some("direct".into())),None,None,None,None,None,None).is_err());
     let saved=m.clone_credential(id).unwrap();assert_eq!(saved.proxy_url,before.proxy_url);assert_eq!(saved.proxy_password,before.proxy_password);assert!(saved.static_ip_required);
     std::fs::remove_file(&path).unwrap();std::fs::create_dir(&path).unwrap();
-    assert!(m.update_credential(id,None,Some(before.proxy_url),None,None,None,Some(Some("not-saved".into())),None).is_err());
+    assert!(m.update_credential(id,None,Some(before.proxy_url),None,None,None,Some(Some("not-saved".into())),None,None).is_err());
     assert_eq!(m.clone_credential(id).unwrap().source_channel.as_deref(),Some("saved"));drop(lease);std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -1513,7 +1516,7 @@ fn partial_static_edit_preserves_concurrent_email_discovery() {
         c.email=Some("discovered@example.invalid".into());
         c.access_token=Some("rotated-test-token".into());c.subscription_title=Some("KIRO PRO MAX".into());
     })));
-    m.update_credential(1,None,Some(url),None,None,None,Some(Some("new remark".into())),None).unwrap();
+    m.update_credential(1,None,Some(url),None,None,None,Some(Some("new remark".into())),None,None).unwrap();
     let updated=m.clone_credential(1).unwrap();
     assert_eq!(updated.email.as_deref(),Some("discovered@example.invalid"),"Partial edit overwrote the email filled by an in-flight balance query");
     assert_eq!(updated.source_channel.as_deref(),Some("new remark"));
@@ -1534,7 +1537,7 @@ fn partial_static_edit_honors_explicit_values_and_clears() {
             c.groups=vec!["previous".into()];c.source_channel=Some("previous".into());
             c.metadata.extra.insert("note".into(),serde_json::json!("previous"));
         })));
-        m.update_credential(1,Some(email.clone()),None,None,None,Some(vec![" new ".into()," ".into()]),Some(Some(" ".into())),Some(Default::default())).unwrap();
+        m.update_credential(1,Some(email.clone()),None,None,None,Some(vec![" new ".into()," ".into()]),Some(Some(" ".into())),Some(Default::default()),None).unwrap();
         let updated=m.clone_credential(1).unwrap();
         assert_eq!(updated.email,email.filter(|s| !s.is_empty()));
         assert_eq!(updated.groups,vec!["new"]);assert!(updated.source_channel.is_none());
@@ -1551,7 +1554,7 @@ fn failed_partial_static_edit_preserves_concurrent_discovery() {
     EDIT_SNAPSHOT_HOOK.with(|slot| *slot.borrow_mut()=Some(Box::new(move || {
         refresh.entries.lock()[0].credentials.email=Some("discovered@example.invalid".into());
     })));
-    assert!(m.update_credential(1,Some(Some("edited@example.invalid".into())),None,None,None,None,Some(Some("not saved".into())),None).is_err());
+    assert!(m.update_credential(1,Some(Some("edited@example.invalid".into())),None,None,None,None,Some(Some("not saved".into())),None,None).is_err());
     let updated=m.clone_credential(1).unwrap();
     assert_eq!(updated.email.as_deref(),Some("discovered@example.invalid"));
     assert_eq!(updated.source_channel.as_deref(),Some("original"));assert!(updated.static_ip_required);
@@ -1568,7 +1571,7 @@ fn ordinary_host_stays_pinned_after_edit_delete_or_global_change() {
         if mode=="global" { m.set_global_proxy(Some(proxy.clone())); }
         let guard=m.pin_proxy_use(&c,Some(&proxy)).unwrap();
         match mode {
-            "edit" => m.update_credential(1,None,Some(Some("direct".into())),None,None,None,None,None).unwrap(),
+            "edit" => m.update_credential(1,None,Some(Some("direct".into())),None,None,None,None,None,None).unwrap(),
             "delete" => m.delete_credential(1).unwrap(),
             _ => m.set_global_proxy(None),
         }
@@ -1592,7 +1595,7 @@ fn ordinary_shared_hosts_release_only_after_last_user_and_drop_needs_no_lock() {
 fn stale_proxy_snapshot_cannot_use_new_static_owner() {
     let mut old=account("old");old.id=Some(1);old.proxy_url=Some("http://192.0.2.10:3000".into());
     let mut other=account("new");other.id=Some(2);let m=manager(None,vec![old.clone(),other]);
-    m.update_credential(1,None,Some(Some("direct".into())),None,None,None,None,None).unwrap();
+    m.update_credential(1,None,Some(Some("direct".into())),None,None,None,None,None,None).unwrap();
     m.static_ip_import(vec![input("192.0.2.10")]).unwrap();m.static_ip_bind(2,Some(1)).unwrap();
     let proxy=ProxyConfig::new("http://192.0.2.10:3000");
     assert!(m.pin_proxy_use(&old,Some(&proxy)).is_err());
@@ -1674,7 +1677,7 @@ fn omitted_socks_ports_cannot_bypass_ownership_type_or_global_checks() {
         let mut a=account("owner");a.id=Some(1);let mut b=account("other");b.id=Some(2);
         let m=manager(None,vec![a,b]);m.static_ip_import(vec![input("192.0.2.10")]).unwrap();m.static_ip_bind(1,Some(1)).unwrap();
         let url=format!("{scheme}://192.0.2.10");
-        assert!(m.update_credential(2,None,Some(Some(url.clone())),None,None,None,None,None).is_err());
+        assert!(m.update_credential(2,None,Some(Some(url.clone())),None,None,None,None,None,None).is_err());
         assert!(m.guard_static_global_proxy(Some(&url)).is_err());
         let mut imported=account("new");imported.proxy_url=Some(url.clone());
         assert!(m.prepare_static_ip(&mut imported).is_err());
@@ -1742,7 +1745,7 @@ fn mapped_ipv4_alias_cannot_bypass_binding_import_type_or_global_checks() {
     for (host, alias) in [("192.0.2.10", "http://[::ffff:192.0.2.10]:3000"), ("::ffff:192.0.2.10", "http://192.0.2.10:3000")] {
         let mut a=account("owner");a.id=Some(1);let mut b=account("other");b.id=Some(2);
         let m=manager(None,vec![a,b]);m.static_ip_import(vec![input(host)]).unwrap();m.static_ip_bind(1,Some(1)).unwrap();
-        assert!(m.update_credential(2,None,Some(Some(alias.into())),None,None,None,None,None).is_err());
+        assert!(m.update_credential(2,None,Some(Some(alias.into())),None,None,None,None,None,None).is_err());
         assert!(m.guard_static_global_proxy(Some(alias)).is_err());
         let mut imported=account("new");imported.proxy_url=Some(alias.into());
         assert!(m.prepare_static_ip(&mut imported).is_err());
@@ -1813,7 +1816,7 @@ fn numeric_ipv4_aliases_cannot_bypass_exclusivity() {
         assert_eq!(endpoint_key(&url), Some("127.0.0.1".into()));
         let mut a=account("owner");a.id=Some(1);let mut b=account("other");b.id=Some(2);
         let m=manager(None,vec![a,b]);m.static_ip_import(vec![input("127.0.0.1")]).unwrap();m.static_ip_bind(1,Some(1)).unwrap();
-        assert!(m.update_credential(2,None,Some(Some(url)),None,None,None,None,None).is_err());
+        assert!(m.update_credential(2,None,Some(Some(url)),None,None,None,None,None,None).is_err());
     }
     assert_eq!(endpoint_key("socks5://proxy.example:3000"),Some("proxy.example".into()));
 }
