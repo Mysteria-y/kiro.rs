@@ -1,4 +1,4 @@
-import { parseCredentialImport, importedSubscriptionTitle, normalizeImportExpiresAt } from '../src/lib/credential-import'
+import { parseCredentialImport, importedSubscriptionTitle, normalizeImportExpiresAt, selectImportProxy } from '../src/lib/credential-import'
 import { expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import { normalizeImportAuthMethod, sha256Hex, extractErrorMessage } from '../src/lib/utils'
@@ -18,7 +18,7 @@ export async function importRequests(kind:'batch'|'kam', input:unknown, pool=tru
   const captured:AddCredentialRequest[]=[];const errors:string[]=[]
   const args={jsonInput:JSON.stringify(raw ? input : [input]),skipErrorAccounts:true,
     existingCredentials:{credentials:[]},proxyPool:{proxies:pool?[{enabled:true,url:ordinary}]:[]},
-    parseCredentialImport,importedSubscriptionTitle,normalizeImportExpiresAt,normalizeImportAuthMethod,sha256Hex,extractErrorMessage,metadataFieldDefault,metadataFieldValues,normalizeKamAccount,
+    selectImportProxy,parseCredentialImport,importedSubscriptionTitle,normalizeImportExpiresAt,normalizeImportAuthMethod,sha256Hex,extractErrorMessage,metadataFieldDefault,metadataFieldValues,normalizeKamAccount,
     setImporting:()=>{},setProgress:()=>{},setCurrentProcessing:()=>{},setResults:()=>{},updateResult:()=>{},
     abortRef:{current:null},queryClient:{invalidateQueries:async()=>{}},
     toast:{error:(s:string)=>errors.push(s),success:()=>{},warning:()=>{},info:()=>{}},
@@ -138,3 +138,19 @@ test('malformed JSON never echoes credential values and never evaluates text', (
   catch(error) {expect(String(error)).not.toContain('private-fixture');expect(String(error)).toContain('JSON')}
  }
 })
+
+for (const kind of ['kam', 'batch'] as const) {
+  test(`${kind} skips the shared proxy pool for corporate imports`, async () => {
+    for (const identity of [
+      { authMethod: 'IdC', provider: 'Enterprise', clientId: 'id', clientSecret: 'secret' },
+      { authMethod: 'IdC', provider: 'IAM_SSO', clientId: 'id', clientSecret: 'secret' },
+      { authMethod: 'external_idp', provider: 'AzureAD', clientId: 'id', tokenEndpoint: 'https://example.invalid/token' },
+    ]) {
+      const { captured, errors } = await importRequests(kind, { refreshToken: personal().refreshToken, ...identity })
+      expect(errors).toEqual([])
+      expect(captured).toHaveLength(1)
+      expect(captured[0].proxyUrl).toBeUndefined()
+      expect(captured[0].proxyAutoAssigned).toBe(false)
+    }
+  })
+}

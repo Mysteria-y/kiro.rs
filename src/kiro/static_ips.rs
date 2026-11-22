@@ -556,6 +556,13 @@ impl MultiTokenManager {
         // Imported lifecycle flags are never authoritative.
         cred.static_ip_required = false;
         if !eligible(&store.inventory, cred) {
+            use crate::kiro::traffic::AccountType;
+            if proxy_auto_assigned && matches!(AccountType::detect(cred),
+                AccountType::Enterprise | AccountType::IamSso | AccountType::EntraId) {
+                cred.proxy_url = None;
+                cred.proxy_username = None;
+                cred.proxy_password = None;
+            }
             if store.contains(cred.proxy_url.as_deref()) { return Err(invalid("该凭据类型不允许使用静态 IP")); }
             return self.reserve_ordinary_import(&mut store, cred);
         }
@@ -895,6 +902,29 @@ mod tests {
     }
 
     #[test]
+    fn enterprise_import_ignores_auto_pool_proxy_but_validates_explicit_proxy() {
+        let m = manager(None, vec![]);
+        m.static_ip_import(vec![input("192.0.2.10")]).unwrap();
+        for (method, provider) in [("idc", "Enterprise"), ("idc", "IAM_SSO"), ("external_idp", "AzureAD"), ("external_idp", "Github")] {
+            let mut c = account("corporate");
+            c.auth_method = Some(method.into());
+            c.provider = Some(provider.into());
+            for address in ["http://192.0.2.10:3000", "http://127.0.0.9:3000"] {
+                c.proxy_url = Some(address.into());
+                c.proxy_username = Some("pool-user".into());
+                c.proxy_password = Some("pool-secret".into());
+                assert!(m.prepare_static_ip_with_proxy_origin(&mut c, true).unwrap().is_none());
+                assert!(c.proxy_url.is_none() && c.proxy_username.is_none() && c.proxy_password.is_none());
+                assert!(!c.static_ip_required);
+            }
+            c.proxy_url = Some("http://192.0.2.10:3000".into());
+            assert!(m.prepare_static_ip_with_proxy_origin(&mut c, false).is_err());
+            c.proxy_url = Some("http://127.0.0.9:3000".into());
+            assert!(!m.prepare_static_ip_with_proxy_origin(&mut c, false).unwrap().unwrap().exclusive);
+        }
+    }
+
+    #[test]
     fn auto_pool_fallback_respects_personal_provider_whitelist_and_excludes_api_keys() {
         let m = manager(None, vec![]);
         m.static_ip_import(vec![input("192.0.2.10")]).unwrap();
@@ -902,8 +932,6 @@ mod tests {
         for (method, provider, key, expected) in [
             ("social", Some("Google"), None, true),
             ("social", None, None, false),
-            ("idc", Some("Enterprise"), None, false),
-            ("external_idp", Some("Github"), None, false),
             ("api_key", Some("Github"), Some("ksk-fixture"), false),
             ("idc", Some("BuilderID"), None, true),
         ] {
