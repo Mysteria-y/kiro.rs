@@ -1,4 +1,4 @@
-import { parseCredentialImport, normalizeImportExpiresAt } from '@/lib/credential-import'
+import { parseCredentialImport, normalizeImportExpiresAt, selectImportProxy } from '@/lib/credential-import'
 import type { CredentialTraffic } from '@/api/traffic'
 import { useRef, useState } from 'react'
 import { toast } from 'sonner'
@@ -182,13 +182,6 @@ export function BatchImportDialog({ open, onOpenChange }: BatchImportDialogProps
           saleStatus: saleStatus as CredentialSaleStatus,
         }
 
-        // 自动选取的共享代理标记为备用，由后端决定静态 IP 是否优先。
-        let proxyAutoAssigned = false
-        if (!cred.proxyUrl?.trim() && enabledProxies.length > 0) {
-          const picked = enabledProxies[Math.floor(Math.random() * enabledProxies.length)]
-          cred.proxyUrl = picked.url
-          proxyAutoAssigned = true
-        }
         const isApiKeyCred = !!(cred.kiroApiKey?.trim()) || cred.authMethod === 'api_key'
 
         updateResult(i, { status: 'checking' })
@@ -222,8 +215,7 @@ export function BatchImportDialog({ open, onOpenChange }: BatchImportDialogProps
               traffic: cred.traffic,
               endpoint: cred.endpoint?.trim() || undefined,
               email: cred.email?.trim() || undefined,
-              proxyUrl: cred.proxyUrl?.trim() || undefined,
-              proxyAutoAssigned,
+              ...selectImportProxy(enabledProxies, 'api_key', undefined, cred.proxyUrl),
               proxyUsername: cred.proxyUsername?.trim() || undefined,
               proxyPassword: cred.proxyPassword?.trim() || undefined,
               metadata,
@@ -284,8 +276,7 @@ export function BatchImportDialog({ open, onOpenChange }: BatchImportDialogProps
               traffic: cred.traffic,
               endpoint: cred.endpoint?.trim() || undefined,
               email: cred.email?.trim() || undefined,
-              proxyUrl: cred.proxyUrl?.trim() || undefined,
-              proxyAutoAssigned,
+              ...selectImportProxy(enabledProxies, authMethod, cred.provider, cred.proxyUrl),
               proxyUsername: cred.proxyUsername?.trim() || undefined,
               proxyPassword: cred.proxyPassword?.trim() || undefined,
               metadata,

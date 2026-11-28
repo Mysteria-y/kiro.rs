@@ -1,4 +1,4 @@
-import { importedSubscriptionTitle } from '@/lib/credential-import'
+import { importedSubscriptionTitle, selectImportProxy } from '@/lib/credential-import'
 import { normalizeKamAccount } from '@/lib/kam-import'
 import type { CredentialTraffic } from '@/api/traffic'
 import { useState, useMemo, useRef } from 'react'
@@ -325,11 +325,6 @@ export function KamImportDialog({ open, onOpenChange }: KamImportDialogProps) {
           account.idp?.trim() ||
           (isExternalIdp ? 'AzureAD' : undefined)
 
-        // 池中自动选取的代理仅作备用；静态 IP 自动分配由后端优先判断。
-        const proxyUrl = enabledProxies.length > 0
-          ? enabledProxies[Math.floor(Math.random() * enabledProxies.length)].url
-          : undefined
-
         toImport.push({
           index: i,
           req: {
@@ -351,8 +346,7 @@ export function KamImportDialog({ open, onOpenChange }: KamImportDialogProps) {
             machineId: account.machineId?.trim() || undefined,
             traffic: account.traffic,
             email: account.email?.trim() || undefined,
-            proxyUrl,
-            proxyAutoAssigned: !!proxyUrl,
+            ...selectImportProxy(enabledProxies, authMethod, provider),
           },
         })
       }
