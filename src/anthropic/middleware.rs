@@ -22,6 +22,8 @@ use super::types::ErrorResponse;
 /// 命中的鉴权上下文（注入到请求扩展，供 handler 记录用量）
 #[derive(Clone, Debug)]
 pub struct KeyContext {
+    /// 服务端生成的请求 ID，与客户端响应头及链路记录一致。
+    pub request_id: String,
     /// 命中的客户端 Key id
     pub key_id: u64,
     /// 该 Key 绑定的账号分组；None 表示未绑定，可使用全部账号
@@ -30,6 +32,20 @@ pub struct KeyContext {
     pub key_source: TraceKeySource,
     /// 客户端 IP（转发头优先，回落到 TCP 对端），仅用于请求日志
     pub client_ip: Option<String>,
+}
+
+#[derive(Clone)]
+struct RequestId(String);
+
+/// Generate a fresh ID for every API request, including authentication and parsing errors.
+pub async fn request_id_middleware(mut request: Request<Body>, next: Next) -> Response {
+    let id = uuid::Uuid::new_v4().to_string();
+    request.extensions_mut().insert(RequestId(id.clone()));
+    let mut response = next.run(request).await;
+    let value = axum::http::HeaderValue::from_str(&id).expect("UUID is a valid header value");
+    response.headers_mut().insert("request-id", value.clone());
+    response.headers_mut().insert("x-request-id", value);
+    response
 }
 
 /// 应用共享状态
@@ -127,7 +143,11 @@ pub async fn auth_middleware(
             KeyAuth::Ok(id) => {
                 let group = mgr.group_of(id);
                 let client_ip = auth::extract_client_ip(&request);
+                let request_id = request.extensions().get::<RequestId>()
+                    .map(|id| id.0.clone())
+                    .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
                 request.extensions_mut().insert(KeyContext {
+                    request_id,
                     key_id: id,
                     group,
                     key_source: TraceKeySource::ClientKey,
@@ -169,4 +189,8 @@ pub fn cors_layer() -> tower_http::cors::CorsLayer {
         .allow_origin(Any)
         .allow_methods(Any)
         .allow_headers(Any)
+        .expose_headers([
+            axum::http::HeaderName::from_static("request-id"),
+            axum::http::HeaderName::from_static("x-request-id"),
+        ])
 }

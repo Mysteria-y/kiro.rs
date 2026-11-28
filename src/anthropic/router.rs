@@ -18,7 +18,7 @@ use crate::model::config::ToolCompatibilityMode;
 use super::{
     cache_metering::SharedCacheMeter,
     handlers::{count_tokens, get_models, post_messages, post_messages_cc},
-    middleware::{AppState, auth_middleware, cors_layer},
+    middleware::{AppState, auth_middleware, cors_layer, request_id_middleware},
     openai::post_chat_completions,
     responses::post_responses,
 };
@@ -118,5 +118,6 @@ pub fn create_router_with_shared_provider(
         .nest("/cc/v1", cc_v1_routes)
         .layer(cors_layer())
         .layer(DefaultBodyLimit::max(MAX_BODY_SIZE))
+        .layer(middleware::from_fn(request_id_middleware))
         .with_state(state)
 }

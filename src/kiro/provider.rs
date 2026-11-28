@@ -23,7 +23,7 @@ use crate::kiro::error::{
 use crate::kiro::machine_id;
 use crate::kiro::model::credentials::KiroCredentials;
 use crate::kiro::token_manager::MultiTokenManager;
-use crate::model::config::TlsBackend;
+use crate::model::config::{Config, TlsBackend};
 use parking_lot::Mutex;
 
 #[cfg(test)]
@@ -44,6 +44,30 @@ enum ModelApi429Action {
     Failover,
     RetryCurrent,
     Return,
+}
+
+#[derive(Clone, Copy)]
+enum RequestTimeouts {
+    Streaming,
+    OpusToolStream,
+    NonStreaming,
+}
+
+impl RequestTimeouts {
+    fn total_secs(self, config: &Config) -> u64 {
+        match self {
+            Self::NonStreaming => config.effective_upstream_non_stream_timeout_secs(),
+            Self::Streaming | Self::OpusToolStream => config.effective_upstream_total_timeout_secs(),
+        }
+    }
+
+    fn read_secs(self, config: &Config) -> u64 {
+        match self {
+            Self::OpusToolStream => config.upstream_read_timeout_secs
+                .max(config.upstream_tool_stream_read_timeout_secs),
+            Self::Streaming | Self::NonStreaming => config.upstream_read_timeout_secs,
+        }
+    }
 }
 
 /// HTTP Client 缓存容量上限（不含常驻的全局代理 client）。
@@ -134,6 +158,7 @@ pub struct KiroProvider {
     /// 不同代理配置的凭据使用不同的 Client，共享相同代理的凭据复用 Client。
     /// 带容量上限淘汰（全局代理 client 常驻），避免代理数量增长导致内存无界增长。
     client_cache: Mutex<ClientCache>,
+    opus_tool_stream_client_cache: Mutex<ClientCache>,
     non_stream_client_cache: Mutex<ClientCache>,
     /// TLS 后端配置
     tls_backend: TlsBackend,
@@ -180,6 +205,7 @@ impl KiroProvider {
             non_stream_total_secs = config.effective_upstream_non_stream_timeout_secs(),
             connect_secs = config.upstream_connect_timeout_secs,
             read_secs = config.upstream_read_timeout_secs,
+            opus_tool_stream_read_secs = RequestTimeouts::OpusToolStream.read_secs(config),
             "上游请求超时配置"
         );
         let initial_client = build_client_with_timeouts(
@@ -191,6 +217,16 @@ impl KiroProvider {
         )
         .expect("创建 HTTP 客户端失败");
         let client_cache = ClientCache::new(proxy.clone(), initial_client, CLIENT_CACHE_CAP);
+        let opus_tool_stream_client = build_client_with_timeouts(
+            proxy.as_ref(),
+            RequestTimeouts::OpusToolStream.total_secs(config),
+            tls_backend,
+            config.upstream_connect_timeout_secs,
+            RequestTimeouts::OpusToolStream.read_secs(config),
+        )
+        .expect("创建 Opus 工具流式 HTTP 客户端失败");
+        let opus_tool_stream_client_cache =
+            ClientCache::new(proxy.clone(), opus_tool_stream_client, CLIENT_CACHE_CAP);
         let non_stream_client = build_client_with_timeouts(
             proxy.as_ref(),
             config.effective_upstream_non_stream_timeout_secs(),
@@ -205,6 +241,7 @@ impl KiroProvider {
         Self {
             token_manager,
             client_cache: Mutex::new(client_cache),
+            opus_tool_stream_client_cache: Mutex::new(opus_tool_stream_client_cache),
             non_stream_client_cache: Mutex::new(non_stream_client_cache),
             tls_backend,
             endpoints,
@@ -214,11 +251,15 @@ impl KiroProvider {
     }
 
     /// 根据凭据的代理配置获取（或创建并缓存）对应的 reqwest::Client
-    fn client_for_proxy(&self, effective: Option<ProxyConfig>, is_stream: bool) -> anyhow::Result<Client> {
-        let mut cache = if is_stream {
-            self.client_cache.lock()
-        } else {
-            self.non_stream_client_cache.lock()
+    fn client_for_proxy(
+        &self,
+        effective: Option<ProxyConfig>,
+        timeouts: RequestTimeouts,
+    ) -> anyhow::Result<Client> {
+        let mut cache = match timeouts {
+            RequestTimeouts::Streaming => self.client_cache.lock(),
+            RequestTimeouts::OpusToolStream => self.opus_tool_stream_client_cache.lock(),
+            RequestTimeouts::NonStreaming => self.non_stream_client_cache.lock(),
         };
         // 在缓存锁内读取最新代理，避免并发请求用旧快照将缓存切回旧全局代理。
         let global_proxy = self.token_manager.proxy();
@@ -229,14 +270,10 @@ impl KiroProvider {
         let config = self.token_manager.config();
         let client = build_client_with_timeouts(
             effective.as_ref(),
-            if is_stream {
-                config.effective_upstream_total_timeout_secs()
-            } else {
-                config.effective_upstream_non_stream_timeout_secs()
-            },
+            timeouts.total_secs(config),
             self.tls_backend,
             config.upstream_connect_timeout_secs,
-            config.upstream_read_timeout_secs,
+            timeouts.read_secs(config),
         )?;
         cache.insert(effective, client.clone());
         Ok(client)
@@ -245,12 +282,12 @@ impl KiroProvider {
     /// Snapshot the hot global proxy once per attempt and keep static/DNS ownership
     /// pinned through the response. Cache refresh must not bypass that guard.
     async fn prepare_client(
-        &self, credentials: &KiroCredentials, is_stream: bool,
+        &self, credentials: &KiroCredentials, timeouts: RequestTimeouts,
     ) -> anyhow::Result<(Client, crate::kiro::token_manager::static_ips::ProxyUse)> {
         let global_proxy = self.token_manager.proxy();
         let effective = credentials.effective_proxy(global_proxy.as_ref());
         let proxy_use = self.token_manager.prepare_proxy_use(credentials, effective.as_ref()).await?;
-        let client = self.client_for_proxy(proxy_use.proxy().cloned(), is_stream)?;
+        let client = self.client_for_proxy(proxy_use.proxy().cloned(), timeouts)?;
         Ok((client, proxy_use))
     }
 
@@ -528,7 +565,9 @@ impl KiroProvider {
             let url = endpoint.mcp_url(&rctx);
             let body = endpoint.transform_mcp_body(request_body, &rctx);
 
-            let (client, proxy_use) = self.prepare_client(&ctx.credentials, true).await?;
+            let (client, proxy_use) = self
+                .prepare_client(&ctx.credentials, RequestTimeouts::Streaming)
+                .await?;
             let base = client
                 .post(&url)
                 .body(body)
@@ -791,7 +830,18 @@ impl KiroProvider {
         let api_type = if is_stream { "流式" } else { "非流式" };
 
         // 尝试从请求体中提取模型与会话标识
-        let (model, session_id) = Self::extract_routing_hints(request_body);
+        let (model, session_id, has_tools) = Self::extract_routing_hints(request_body);
+        let timeouts = if !is_stream {
+            RequestTimeouts::NonStreaming
+        } else if has_tools
+            && model.as_deref().is_some_and(|m| m.starts_with("claude-opus-"))
+            && RequestTimeouts::OpusToolStream.read_secs(self.token_manager.config())
+                > self.token_manager.config().upstream_read_timeout_secs
+        {
+            RequestTimeouts::OpusToolStream
+        } else {
+            RequestTimeouts::Streaming
+        };
 
         for attempt in 0..max_retries {
             let attempt_start = Instant::now();
@@ -883,7 +933,7 @@ impl KiroProvider {
             tracing::debug!("使用端点 [{}] POST {}", endpoint.name(), url);
             tracing::debug!("实际发送请求体: {}", body);
 
-            let (client, proxy_use) = self.prepare_client(&ctx.credentials, is_stream).await?;
+            let (client, proxy_use) = self.prepare_client(&ctx.credentials, timeouts).await?;
             let base = client.post(&url)
                 .body(body)
                 .header("content-type", endpoint.content_type());
@@ -1339,31 +1389,34 @@ impl KiroProvider {
         });
     }
 
-    /// 一次解析同时取出调度需要的两个提示：
+    /// 一次解析取出模型、会话 ID 及当前消息是否携带工具定义：
     /// - 模型 id（`conversationState.currentMessage.userInputMessage.modelId`），用于按模型过滤凭据
     /// - 会话 id（`conversationState.conversationId`），用于会话粘性路由
-    fn extract_routing_hints(request_body: &str) -> (Option<String>, Option<String>) {
+    fn extract_routing_hints(request_body: &str) -> (Option<String>, Option<String>, bool) {
         use serde_json::Value;
 
         let Ok(json) = serde_json::from_str::<Value>(request_body) else {
-            return (None, None);
+            return (None, None, false);
         };
         let Some(state) = json.get("conversationState") else {
-            return (None, None);
+            return (None, None, false);
         };
-        let model = state
-            .get("currentMessage")
-            .and_then(|m| m.get("userInputMessage"))
+        let input = state.pointer("/currentMessage/userInputMessage");
+        let model = input
             .and_then(|m| m.get("modelId"))
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let has_tools = input
+            .and_then(|m| m.pointer("/userInputMessageContext/tools"))
+            .and_then(Value::as_array)
+            .is_some_and(|tools| !tools.is_empty());
         let session = state
             .get("conversationId")
             .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(|s| s.to_string());
-        (model, session)
+        (model, session, has_tools)
     }
 
     fn retry_delay(attempt: usize) -> Duration {

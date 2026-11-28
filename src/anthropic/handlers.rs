@@ -213,7 +213,7 @@ impl RequestTracer {
     fn new(state: &AppState, options: RequestTraceOptions) -> Self {
         Self {
             store: state.trace_store.clone(),
-            trace_id: Uuid::new_v4().to_string(),
+            trace_id: options.key_ctx.request_id.clone(),
             ts: Utc::now().to_rfc3339(),
             key_id: options.key_ctx.key_id,
             key_source: options.key_ctx.key_source,
@@ -2292,6 +2292,7 @@ mod tests {
             &state,
             RequestTraceOptions {
                 key_ctx: KeyContext {
+                    request_id: Uuid::new_v4().to_string(),
                     key_id: 0,
                     group: None,
                     key_source: TraceKeySource::MasterApiKey,
@@ -2339,6 +2340,7 @@ mod tests {
             &state,
             RequestTraceOptions {
                 key_ctx: KeyContext {
+                    request_id: Uuid::new_v4().to_string(),
                     key_id: 0,
                     group: None,
                     key_source: TraceKeySource::MasterApiKey,

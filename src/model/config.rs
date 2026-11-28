@@ -144,6 +144,11 @@ pub struct Config {
     #[serde(default = "default_upstream_read_timeout_secs")]
     pub upstream_read_timeout_secs: u64,
 
+    /// Read timeout floor for streaming Opus requests that carry tool definitions.
+    /// Explicit 0 uses the regular read timeout.
+    #[serde(default = "default_upstream_tool_stream_read_timeout_secs")]
+    pub upstream_tool_stream_read_timeout_secs: u64,
+
     /// Deadline for a whole upstream API request, body included. An active
     /// stream cannot reset it, so it also caps how long an answer may be.
     /// When absent, preserve upstreamRequestTimeoutSecs (default 3600s).
@@ -446,6 +451,10 @@ fn default_upstream_read_timeout_secs() -> u64 {
     120
 }
 
+fn default_upstream_tool_stream_read_timeout_secs() -> u64 {
+    300
+}
+
 fn default_load_balancing_mode() -> String {
     "priority".to_string()
 }
@@ -544,6 +553,7 @@ impl Default for Config {
             upstream_request_timeout_secs: default_upstream_request_timeout_secs(),
             upstream_connect_timeout_secs: default_upstream_connect_timeout_secs(),
             upstream_read_timeout_secs: default_upstream_read_timeout_secs(),
+            upstream_tool_stream_read_timeout_secs: default_upstream_tool_stream_read_timeout_secs(),
             upstream_total_timeout_secs: None,
             upstream_non_stream_timeout_secs: None,
             count_tokens_api_url: None,
@@ -713,6 +723,7 @@ mod tests {
         let config: Config = serde_json::from_str("{}").unwrap();
         assert_eq!(config.upstream_connect_timeout_secs, 15);
         assert_eq!(config.upstream_read_timeout_secs, 120);
+        assert_eq!(config.upstream_tool_stream_read_timeout_secs, 300);
         assert_eq!(config.upstream_request_timeout_secs, 3600);
         assert_eq!(Config::default().upstream_connect_timeout_secs, 15);
         assert_eq!(Config::default().upstream_read_timeout_secs, 120);

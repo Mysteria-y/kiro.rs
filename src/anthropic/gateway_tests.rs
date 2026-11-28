@@ -49,6 +49,7 @@ enum Mode {
     InvalidFrame,
     Empty,
     Tools,
+    SlowTools,
     Stalled,
     SlowHeaders,
     SlowErrorBody,
@@ -203,6 +204,20 @@ async fn fixture_with_config(mode: Mode, config: Config) -> Fixture {
                 ] { bytes.extend_from_slice(&part); }
                 return Response::new(Body::from(bytes));
             }
+            if matches!(mode, Mode::SlowTools) {
+                let parts = [
+                    frame("reasoningContentEvent", json!({"text":"thinking"})),
+                    frame("toolUseEvent", json!({"name":"run","toolUseId":"call_1","input":"{\"command\":\"hello\"}","stop":true})),
+                    frame("metadataEvent", json!({"stopReason":"TOOL_USE"})),
+                ];
+                let chunks = stream::iter(parts).enumerate().then(|(index, part)| async move {
+                    if index == 1 {
+                        tokio::time::sleep(Duration::from_millis(1400)).await;
+                    }
+                    Ok::<_, Infallible>(part)
+                });
+                return Response::new(Body::from_stream(chunks));
+            }
             if matches!(mode, Mode::Refused | Mode::RefusedWithSearch | Mode::RefusedWithPartialTool | Mode::RefusedWithInvalidTool | Mode::RefusedWithEmptyTool | Mode::RefusedBare) {
                 let mut bytes = Vec::new();
                 if matches!(mode, Mode::RefusedWithSearch) {
@@ -281,6 +296,7 @@ async fn fixture_with_config(mode: Mode, config: Config) -> Fixture {
 
 fn key() -> KeyContext {
     KeyContext {
+        request_id: uuid::Uuid::new_v4().to_string(),
         key_id: 0,
         group: None,
         key_source: TraceKeySource::MasterApiKey,
@@ -850,6 +866,42 @@ async fn gateway_stalled_body_times_out_without_normal_completion() {
 }
 
 #[tokio::test]
+async fn gateway_opus_tool_stream_survives_longer_idle_gap() {
+    let config: Config = serde_json::from_value(json!({
+        "upstreamReadTimeoutSecs": 1,
+        "upstreamToolStreamReadTimeoutSecs": 3,
+    })).unwrap();
+    let f = fixture_with_config(Mode::SlowTools, config).await;
+    let base = json!({
+        "model": "claude-opus-5-5",
+        "max_tokens": 1024,
+        "stream": true,
+        "messages": [{"role":"user","content":"hello"}],
+    });
+    let mut with_tool = base.clone();
+    with_tool["tools"] = json!([{
+        "name":"run",
+        "description":"Return the command",
+        "input_schema":{"type":"object","properties":{"command":{"type":"string"}}},
+    }]);
+    let response = request_payload(f.state.clone(), "messages", with_tool.clone()).await;
+    let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+    let body = String::from_utf8_lossy(&bytes);
+    assert!(body.contains("input_json_delta") && body.contains("hello"), "{body}");
+    assert!(body.contains("event: message_stop") && !body.contains("event: error"), "{body}");
+
+    let response = request_payload(f.state.clone(), "messages", base).await;
+    let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+    let body = String::from_utf8_lossy(&bytes);
+    assert!(body.contains("event: error") && !body.contains("event: message_stop"), "{body}");
+
+    with_tool["stream"] = json!(false);
+    let response = request_payload(f.state.clone(), "messages", with_tool).await;
+    assert_ne!(response.status(), StatusCode::OK);
+    assert_eq!(f.manager.traffic_status()[0].concurrency, 0);
+}
+
+#[tokio::test]
 async fn gateway_header_timeout_does_not_repeat_long_waits() {
     let config: Config = serde_json::from_value(json!({"upstreamReadTimeoutSecs":1})).unwrap();
     let f = fixture_with_config(Mode::SlowHeaders, config).await;
@@ -892,6 +944,68 @@ async fn gateway_first_token_trace_ignores_metadata() {
         "metadata was counted as the first token: {:?}",
         records[0].first_token_ms
     );
+}
+
+#[tokio::test]
+async fn request_id_headers_match_persisted_traces_and_cover_errors() {
+    use crate::admin::client_keys::ClientKeyManager;
+    let f = fixture(Mode::Normal(Duration::ZERO)).await;
+    let store = Arc::new(TraceStore::open_in_memory().unwrap());
+    let keys = Arc::new(ClientKeyManager::new());
+    keys.create_with_key("fixture".into(), None, None, "fixture-key".into());
+    let app = super::router::create_router_with_shared_provider(
+        Some(f.provider.clone()), false, ToolCompatibilityMode::Raw,
+        Some(keys), None, None, None, Some(store.clone()),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await.unwrap();
+    });
+    let client = reqwest::Client::new();
+    let mut ids = HashSet::new();
+    for endpoint in ["/v1/messages", "/cc/v1/messages", "/v1/chat/completions", "/v1/responses"] {
+        for streaming in [false, true] {
+            let payload = json!({"model":"gpt-5.6-sol", "max_tokens":64, "stream":streaming,
+                "messages":[{"role":"user", "content":"hello"}], "input":[{"role":"user", "content":"hello"}]});
+            let response = client.post(format!("http://{address}{endpoint}"))
+                .header("x-api-key", "fixture-key")
+                .header("origin", "https://example.com")
+                .header("x-request-id", "client-supplied-id")
+                .json(&payload).send().await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{endpoint}");
+            let id = response.headers()["request-id"].to_str().unwrap().to_owned();
+            assert_eq!(response.headers()["x-request-id"], id.as_str());
+            assert!(uuid::Uuid::parse_str(&id).is_ok());
+            assert!(ids.insert(id));
+            let exposed = response.headers()["access-control-expose-headers"].to_str().unwrap();
+            assert!(exposed.contains("request-id") && exposed.contains("x-request-id"));
+            response.bytes().await.unwrap();
+        }
+    }
+    let (records, count) = store.query_paged(&TraceQuery { limit: 20, ..Default::default() });
+    assert_eq!(count, ids.len());
+    assert_eq!(records.iter().map(|r| r.trace_id.clone()).collect::<HashSet<_>>(), ids);
+
+    for (key, body, expected) in [("bad-key", "{}", StatusCode::UNAUTHORIZED),
+                                   ("fixture-key", "{", StatusCode::BAD_REQUEST)] {
+        let response = client.post(format!("http://{address}/v1/messages"))
+            .header("x-api-key", key).header("content-type", "application/json")
+            .body(body).send().await.unwrap();
+        assert_eq!(response.status(), expected);
+        let id = response.headers()["request-id"].to_str().unwrap();
+        assert!(uuid::Uuid::parse_str(id).is_ok());
+        assert_eq!(response.headers()["x-request-id"], id);
+        assert!(!ids.contains(id));
+    }
+    for (method, path, expected) in [(reqwest::Method::GET, "/v1/messages", StatusCode::METHOD_NOT_ALLOWED),
+                                     (reqwest::Method::GET, "/v1/does-not-exist", StatusCode::NOT_FOUND)] {
+        let response = client.request(method, format!("http://{address}{path}"))
+            .header("x-api-key", "fixture-key").send().await.unwrap();
+        assert_eq!(response.status(), expected);
+        assert!(response.headers().contains_key("request-id"), "{path}");
+    }
+    server.abort();
 }
 
 #[tokio::test]
