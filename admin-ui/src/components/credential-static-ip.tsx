@@ -4,7 +4,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { toast } from 'sonner'
 import { bindStaticIp, getStaticIps, type StaticIpEntry } from '@/api/static-ips'
 import { Button } from '@/components/ui/button'
-import { eligibleForStaticIp } from '@/lib/static-ip-provider'
+import { canManuallyBindStaticIp } from '@/lib/static-ip-provider'
 import { extractErrorMessage } from '@/lib/utils'
 import type { CredentialStatusItem } from '@/types/api'
 
@@ -21,7 +21,7 @@ export function CredentialStaticIp({ credential }: { credential: CredentialStatu
   const current = entries.find(ip => ip.credentialIds.includes(credential.id))
   const value = selected ?? (current ? String(current.id) : '')
   const target = entries.find(ip => String(ip.id) === value)
-  const allowed = eligibleForStaticIp(credential, pool.data?.allowedProviders ?? [])
+  const allowed = canManuallyBindStaticIp(credential, pool.data)
   const save = useMutation({
     mutationFn: (ipId: number) => bindStaticIp(credential.id, ipId),
     onSuccess: () => { toast.success('静态 IP 已绑定到该账号') },

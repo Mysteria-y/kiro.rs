@@ -1,6 +1,7 @@
 //! Exclusive static proxy inventory. Bindings are derived from credentials, never copied
 //! into a second on-disk map. Lock order: inventory -> credential persistence -> entries.
 use super::*;
+use crate::kiro::traffic::AccountType;
 use std::collections::HashSet;
 use std::io::Write;
 
@@ -45,8 +46,14 @@ pub fn personal_provider(c: &KiroCredentials) -> Option<&'static str> {
         _ => None,
     }
 }
-fn eligible(inventory: &Inventory, c: &KiroCredentials) -> bool {
+fn auto_eligible(inventory: &Inventory, c: &KiroCredentials) -> bool {
     personal_provider(c).is_some_and(|p| inventory.allowed_providers.iter().any(|v| v == p))
+}
+pub(super) fn is_enterprise(c: &KiroCredentials) -> bool {
+    AccountType::detect(c) == AccountType::Enterprise
+}
+fn binding_allowed(inventory: &Inventory, c: &KiroCredentials) -> bool {
+    auto_eligible(inventory, c) || (c.static_ip_required && is_enterprise(c))
 }
 fn waiting_for_static_ip(e: &CredentialEntry) -> bool {
     e.disabled_reason == Some(DisabledReason::WaitingStaticIp)
@@ -60,8 +67,8 @@ fn proxy_busy(e: &CredentialEntry) -> bool {
 pub(super) fn check_static_binding(store: &StaticIpStore, entries: &[CredentialEntry], entry: &CredentialEntry) -> anyhow::Result<()> {
     let c = &entry.credentials;
     if !store.contains(c.proxy_url.as_deref()) { return Ok(()); }
-    if !c.static_ip_required && !eligible(&store.inventory, c) { return Ok(()); }
-    if !eligible(&store.inventory, c) {
+    if !c.static_ip_required && !auto_eligible(&store.inventory, c) { return Ok(()); }
+    if !binding_allowed(&store.inventory, c) {
         return Err(invalid("该凭据类型不允许使用静态 IP，正在等待旧请求结束并释放"));
     }
     let key = c.proxy_url.as_deref().and_then(endpoint_key);
@@ -132,6 +139,7 @@ pub struct StaticIpView {
 pub struct StaticIpResponse {
     pub auto_assign: bool,
     pub allowed_providers: Vec<String>,
+    pub manual_only_credential_ids: Vec<u64>,
     pub waiting_credential_ids: Vec<u64>,
     pub entries: Vec<StaticIpView>,
 }
@@ -229,6 +237,7 @@ impl StaticIpStore {
 }
 pub(super) struct Reservation {
     manager: Arc<MultiTokenManager>, key: Option<String>, exclusive: bool,
+    explicit_enterprise: bool,
     pub(super) proxy: ProxyConfig,
 }
 impl Drop for Reservation {
@@ -246,14 +255,14 @@ impl Drop for Reservation {
 /// Called while holding inventory -> persistence (for static imports) -> entries.
 pub(super) fn validate_import_commit(store: &StaticIpStore, entries: &[CredentialEntry], cred: &KiroCredentials, reservation: Option<&Reservation>) -> anyhow::Result<()> {
     if !store.contains(cred.proxy_url.as_deref()) {
-        if cred.static_ip_required && (cred.proxy_url.is_some() || !eligible(&store.inventory, cred)) {
+        if cred.static_ip_required && (cred.proxy_url.is_some() || !auto_eligible(&store.inventory, cred)) {
             return Err(invalid("静态 IP 绑定或类型策略已变化，账号未导入，请重试"));
         }
         return Ok(());
     }
     let key = cred.proxy_url.as_deref().and_then(endpoint_key).unwrap();
-    if !cred.static_ip_required || !eligible(&store.inventory, cred)
-        || !reservation.is_some_and(|r| r.exclusive && r.key.as_ref() == Some(&key))
+    if !cred.static_ip_required || !binding_allowed(&store.inventory, cred)
+        || !reservation.is_some_and(|r| r.exclusive && r.explicit_enterprise == is_enterprise(cred) && r.key.as_ref() == Some(&key))
         || !store.reserved.contains(&key) || store.ordinary_imports.contains_key(&key)
         || entries.iter().any(|e| e.credentials.proxy_url.as_deref().and_then(endpoint_key).as_ref() == Some(&key)) {
         return Err(invalid("静态 IP 占用或类型策略已变化，账号未导入，请重试"));
@@ -263,7 +272,7 @@ pub(super) fn validate_import_commit(store: &StaticIpStore, entries: &[Credentia
 
 fn validate_providers(providers: &[String]) -> anyhow::Result<()> {
     if providers.iter().any(|p| !["github", "google", "builderid"].contains(&p.as_str())) {
-        return Err(invalid("仅支持个人类型 GitHub、Google、Builder ID；企业、API Key 和未知类型不可使用静态 IP"));
+        return Err(invalid("仅支持个人类型 GitHub、Google、Builder ID；Enterprise 仅可手动绑定，不能加入自动分配类型"));
     }
     Ok(())
 }
@@ -335,7 +344,7 @@ impl MultiTokenManager {
         if let Some(mut v) = providers {
             validate_providers(&v)?; v.sort(); v.dedup(); next.allowed_providers = v;
             if !store.reserved.is_empty() { return Err(invalid("正在导入账号，请完成后再修改类型策略")); }
-            if self.entries.lock().iter().any(|e| store.contains(e.credentials.proxy_url.as_deref()) && !eligible(&next, &e.credentials) && proxy_busy(e)) {
+            if self.entries.lock().iter().any(|e| store.contains(e.credentials.proxy_url.as_deref()) && !binding_allowed(&next, &e.credentials) && proxy_busy(e)) {
                 return Err(invalid("受影响账号仍有请求进行中，请结束后再关闭该类型"));
             }
         }
@@ -360,13 +369,13 @@ impl MultiTokenManager {
         let mut changed = false;
         for (e, c) in entries.iter().zip(snapshot.iter_mut()) {
             let managed = store.contains(c.proxy_url.as_deref());
-            let allowed = eligible(&store.inventory, c);
+            let allowed = binding_allowed(&store.inventory, c);
             if managed && (c.static_ip_required || allowed) && (e.disabled || !allowed) && !proxy_busy(e) {
                 c.proxy_url=None; c.proxy_username=None; c.proxy_password=None;
-                c.static_ip_required=allowed; changed=true;
+                c.static_ip_required=auto_eligible(&store.inventory, c); changed=true;
             } else if managed && allowed && !c.static_ip_required {
                 c.static_ip_required=true; changed=true;
-            } else if !managed && c.static_ip_required && !allowed && !waiting_for_static_ip(e) && !proxy_busy(e) {
+            } else if !managed && c.static_ip_required && !auto_eligible(&store.inventory, c) && !waiting_for_static_ip(e) && !proxy_busy(e) {
                 c.static_ip_required=false; changed=true;
             }
             // Repair already-bound accounts written by the old static input path.
@@ -378,7 +387,7 @@ impl MultiTokenManager {
         }
         let mut used: HashSet<_> = snapshot.iter().filter_map(|c| c.proxy_url.as_deref().and_then(endpoint_key)).collect();
         for (e, c) in entries.iter().zip(snapshot.iter_mut()) {
-            if c.static_ip_required && c.proxy_url.is_none() && (!e.disabled || probe==Some(e.id) || waiting_for_static_ip(e)) && eligible(&store.inventory, c) && !proxy_busy(e) {
+            if c.static_ip_required && c.proxy_url.is_none() && (!e.disabled || probe==Some(e.id) || waiting_for_static_ip(e)) && auto_eligible(&store.inventory, c) && !proxy_busy(e) {
                 if let Some(ip) = store.inventory.entries.iter().find(|ip| {
                     let key=endpoint_key(&ip.url).unwrap();
                     ip.enabled && !used.contains(&key) && !store.reserved.contains(&key) && !self.static_is_global(&key)
@@ -445,16 +454,18 @@ impl MultiTokenManager {
         let store = self.static_ips.lock();
         let entries = store.inventory.entries.iter().map(|e| {
             let key = endpoint_key(&e.url).expect("validated inventory"); let users = self.static_users(&key);
-            let incompatible_legacy = self.entries.lock().iter().any(|c| users.contains(&c.id) && !c.credentials.static_ip_required && !eligible(&store.inventory, &c.credentials));
+            let incompatible_legacy = self.entries.lock().iter().any(|c| users.contains(&c.id) && !c.credentials.static_ip_required && !auto_eligible(&store.inventory, &c.credentials));
             let status = if self.static_is_global(&key) { "global" } else if users.len() > 1 || incompatible_legacy { "conflict" }
-                else if !users.is_empty() && self.entries.lock().iter().any(|c| users.contains(&c.id) && (c.disabled || !eligible(&store.inventory, &c.credentials))) { "releasing" }
+                else if !users.is_empty() && self.entries.lock().iter().any(|c| users.contains(&c.id) && (c.disabled || !binding_allowed(&store.inventory, &c.credentials))) { "releasing" }
                 else if !users.is_empty() { "occupied" } else if store.reserved.contains(&key) { "reserved" }
                 else if !e.enabled { "disabled" } else { "free" };
             StaticIpView { id:e.id, url:e.url.clone(), username:e.username.clone(), has_password:e.password.is_some(),
                 label:e.label.clone(), enabled:e.enabled, status, credential_ids:users }
         }).collect();
+        let credentials = self.entries.lock();
         StaticIpResponse { auto_assign: store.inventory.auto_assign, allowed_providers: store.inventory.allowed_providers.clone(),
-            waiting_credential_ids: self.entries.lock().iter().filter(|e| (!e.disabled || waiting_for_static_ip(e)) && e.credentials.static_ip_required && e.credentials.proxy_url.is_none()).map(|e| e.id).collect(), entries }
+            manual_only_credential_ids: credentials.iter().filter(|e| is_enterprise(&e.credentials)).map(|e| e.id).collect(),
+            waiting_credential_ids: credentials.iter().filter(|e| (!e.disabled || waiting_for_static_ip(e)) && e.credentials.static_ip_required && e.credentials.proxy_url.is_none()).map(|e| e.id).collect(), entries }
     }
     pub fn static_ip_import(&self, inputs: Vec<StaticIpInput>) -> anyhow::Result<()> {
         if inputs.is_empty() || inputs.len() > 1000 { return Err(invalid("每次请导入 1～1000 条静态 IP")); }
@@ -472,7 +483,7 @@ impl MultiTokenManager {
             }
             let users: Vec<_> = credentials.iter().filter(|c| c.credentials.proxy_url.as_deref().and_then(endpoint_key).as_ref() == Some(&key)).collect();
             if users.len() > 1 { return Err(invalid("该 IP 已被多个账号使用，请先解除冲突；本次未导入任何条目")); }
-            if users.iter().any(|c| !eligible(&next, &c.credentials)) {
+            if users.iter().any(|c| !auto_eligible(&next, &c.credentials)) {
                 return Err(invalid("该 IP 已被不允许使用静态 IP 的账号作为普通代理使用；原代理保留，本次未导入任何条目"));
             }
             if users.iter().any(|c| proxy_busy(c)) {
@@ -522,7 +533,7 @@ impl MultiTokenManager {
     pub(super) fn queue_static_ip_import(&self, cred: &mut KiroCredentials, proxy_auto_assigned: bool) -> bool {
         let store = self.static_ips.lock();
         let explicit = cred.proxy_url.as_deref().is_some_and(|url| !url.trim().is_empty());
-        if !store.inventory.auto_assign || !eligible(&store.inventory, cred)
+        if !store.inventory.auto_assign || !auto_eligible(&store.inventory, cred)
             || (explicit && !proxy_auto_assigned) {
             return false;
         }
@@ -541,7 +552,7 @@ impl MultiTokenManager {
         if store.contains(Some(&proxy.url)) { return Err(invalid("普通代理与静态 IP 库冲突，账号未导入")); }
         let key = endpoint_key(&proxy.url);
         if let Some(key) = &key { *store.ordinary_imports.entry(key.clone()).or_default() += 1; }
-        Ok(Some(Reservation { manager:self.clone(), key, exclusive:false, proxy }))
+        Ok(Some(Reservation { manager:self.clone(), key, exclusive:false, explicit_enterprise:false, proxy }))
     }
     pub(super) fn prepare_normal_import(self: &Arc<Self>, cred: &KiroCredentials) -> anyhow::Result<Option<Reservation>> {
         self.reserve_ordinary_import(&mut self.static_ips.lock(), cred)
@@ -555,16 +566,20 @@ impl MultiTokenManager {
         let mut store = self.static_ips.lock();
         // Imported lifecycle flags are never authoritative.
         cred.static_ip_required = false;
-        if !eligible(&store.inventory, cred) {
-            use crate::kiro::traffic::AccountType;
+        let auto_allowed = auto_eligible(&store.inventory, cred);
+        if !auto_allowed {
             if proxy_auto_assigned && matches!(AccountType::detect(cred),
                 AccountType::Enterprise | AccountType::IamSso | AccountType::EntraId) {
                 cred.proxy_url = None;
                 cred.proxy_username = None;
                 cred.proxy_password = None;
             }
-            if store.contains(cred.proxy_url.as_deref()) { return Err(invalid("该凭据类型不允许使用静态 IP")); }
-            return self.reserve_ordinary_import(&mut store, cred);
+            if !store.contains(cred.proxy_url.as_deref()) {
+                return self.reserve_ordinary_import(&mut store, cred);
+            }
+            if proxy_auto_assigned || !is_enterprise(cred) {
+                return Err(invalid("该凭据类型不允许使用静态 IP"));
+            }
         }
         // Decide under the inventory lock at import time, not from a UI snapshot.
         // A user-selected proxy remains explicit; a UI-selected pool proxy is a fallback.
@@ -575,7 +590,7 @@ impl MultiTokenManager {
         let selected = if let Some(url) = explicit {
             let key = endpoint_key(url);
             store.inventory.entries.iter().find(|e| endpoint_key(&e.url)==key).cloned()
-        } else if store.inventory.auto_assign {
+        } else if auto_allowed && store.inventory.auto_assign {
             Some(store.inventory.entries.iter().find(|e| {
                 let key=endpoint_key(&e.url).unwrap();
                 e.enabled && !store.reserved.contains(&key) && self.static_users(&key).is_empty() && !self.static_is_global(&key)
@@ -590,7 +605,23 @@ impl MultiTokenManager {
         cred.proxy_url=Some(ip.url); cred.proxy_username=ip.username; cred.proxy_password=ip.password;
         store.reserved.insert(key.clone());
         let proxy = cred.effective_proxy(None).expect("static inventory has a proxy URL");
-        Ok(Some(Reservation { manager:self.clone(), key:Some(key), exclusive:true, proxy }))
+        Ok(Some(Reservation { manager:self.clone(), key:Some(key), exclusive:true, explicit_enterprise:is_enterprise(cred), proxy }))
+    }
+    pub(crate) fn shared_proxy_targets(&self, mut urls: Vec<String>) -> Vec<String> {
+        let store = self.static_ips.lock();
+        urls.retain(|url| !store.contains(Some(url)));
+        urls
+    }
+
+    pub(crate) fn assign_shared_proxy(&self, id: u64, url: String) -> anyhow::Result<bool> {
+        let store = self.static_ips.lock();
+        let c = self.clone_credential(id).ok_or_else(|| invalid("凭据不存在"))?;
+        if store.contains(Some(&url)) || store.contains(c.proxy_url.as_deref())
+            || c.static_ip_required || is_enterprise(&c) {
+            return Ok(false);
+        }
+        self.update_static_credential(&store, id, None, Some(Some(url)), None, None, None, None, None, None)?;
+        Ok(true)
     }
     pub(crate) fn guard_static_global_proxy(&self, url: Option<&str>) -> anyhow::Result<parking_lot::MutexGuard<'_, StaticIpStore>> {
         let store=self.static_ips.lock();
@@ -618,9 +649,13 @@ impl MultiTokenManager {
             let mut candidate=entry.credentials_snapshot();
             candidate.proxy_url=next.proxy_url; candidate.proxy_username=next.proxy_username; candidate.proxy_password=next.proxy_password;
             candidate.static_ip_required=store.contains(candidate.proxy_url.as_deref());
+            candidate.proxy_auto_assigned=false;
+            candidate.proxy_temporary_direct=false;
             let snapshot:Vec<_>=entries.iter().map(|e| if e.id==credential_id { candidate.clone() } else { e.credentials_snapshot() }).collect();
             self.save_traffic_credentials(&snapshot)?;
-            entries.iter_mut().find(|e| e.id==credential_id).unwrap().credentials=candidate;
+            let entry=entries.iter_mut().find(|e| e.id==credential_id).unwrap();
+            entry.proxy_generation=entry.proxy_generation.wrapping_add(1);
+            entry.credentials=candidate;
         }
         self.invalidate_model_cache(credential_id);
         Ok(())
@@ -671,6 +706,8 @@ impl MultiTokenManager {
             candidate.proxy_url=next.proxy_url;
             candidate.proxy_username=next.proxy_username; candidate.proxy_password=next.proxy_password;
             if proxy_changed {
+                candidate.proxy_auto_assigned=false;
+                candidate.proxy_temporary_direct=false;
                 // The editor submits an unchanged empty URL even for metadata-only
                 // edits. Preserve waiting protection until an actual proxy change.
                 candidate.static_ip_required = if before.proxy_url.is_none() && candidate.proxy_url.is_none() {
@@ -691,6 +728,7 @@ impl MultiTokenManager {
             entry.disabled=candidate.disabled;
             entry.disabled_reason=candidate.disabled_reason.as_deref().and_then(DisabledReason::from_str);
             entry.credentials=candidate;
+            if proxy_changed { entry.proxy_generation=entry.proxy_generation.wrapping_add(1); }
             if load_factor.is_some() { entry.current_weight = 0; }
         }
         if proxy_changed { self.invalidate_model_cache(id); }
@@ -703,7 +741,7 @@ impl MultiTokenManager {
         if !managed { return Ok(false); }
         if let Some(key)=next.proxy_url.as_deref().and_then(endpoint_key) {
             if let Some(ip)=store.inventory.entries.iter().find(|e| endpoint_key(&e.url).as_ref()==Some(&key)) {
-                if !eligible(&store.inventory, next) { return Err(invalid("该凭据类型不允许使用静态 IP")); }
+                if !auto_eligible(&store.inventory, next) && !is_enterprise(next) { return Err(invalid("该凭据类型不允许使用静态 IP")); }
                 if self.entries.lock().iter().any(|e| e.id==id && e.disabled) { return Err(invalid("请先启用账号，再绑定静态 IP")); }
                 let unchanged=before.proxy_url.as_deref().and_then(endpoint_key).as_ref()==Some(&key);
                 if (!ip.enabled && !unchanged) || store.reserved.contains(&key) || self.static_users(&key).iter().any(|other| *other!=id) || self.static_is_global(&key) {
@@ -918,10 +956,49 @@ mod tests {
                 assert!(!c.static_ip_required);
             }
             c.proxy_url = Some("http://192.0.2.10:3000".into());
-            assert!(m.prepare_static_ip_with_proxy_origin(&mut c, false).is_err());
+            assert_eq!(m.prepare_static_ip_with_proxy_origin(&mut c, false).is_ok(), is_enterprise(&c));
             c.proxy_url = Some("http://127.0.0.9:3000".into());
             assert!(!m.prepare_static_ip_with_proxy_origin(&mut c, false).unwrap().unwrap().exclusive);
         }
+    }
+
+    #[test]
+    fn enterprise_manual_binding_is_exclusive_and_never_refills_automatically() {
+        let mut enterprise = account("enterprise");
+        enterprise.id = Some(1);
+        enterprise.auth_method = Some("idc".into());
+        enterprise.provider = Some("Enterprise".into());
+        let mut other = enterprise.clone();
+        other.id = Some(2);
+        let m = manager(None, vec![enterprise, other]);
+        m.static_ip_config(Some(true), Some(vec![])).unwrap();
+        m.static_ip_import(vec![input("192.0.2.10"), input("192.0.2.11")]).unwrap();
+        assert_eq!(m.static_ip_list().entries[0].status, "free");
+        assert_eq!(m.static_ip_list().manual_only_credential_ids.len(), 2);
+        m.static_ip_bind(1, Some(1)).unwrap();
+        assert!(m.static_ip_bind(2, Some(1)).is_err());
+        let c = m.clone_credential(1).unwrap();
+        let proxy = c.effective_proxy(None).unwrap();
+        let pinned = m.pin_proxy_use(&c, Some(&proxy)).unwrap();
+        assert_eq!(pinned.proxy().unwrap().url, "http://192.0.2.10:3000");
+        assert_eq!(c.proxy_username.as_deref(), Some("vendor-user"));
+        m.static_ip_config(None, Some(vec!["google".into()])).unwrap();
+        assert_eq!(m.static_ip_list().entries[0].status, "occupied");
+        assert!(m.static_ip_bind(1, Some(2)).is_err());
+        assert!(!m.assign_shared_proxy(1, "http://192.0.2.99:3128".into()).unwrap());
+        drop(pinned);
+        m.static_ip_bind(1, Some(2)).unwrap();
+        assert_eq!(m.static_ip_list().entries[0].status, "free");
+        m.static_ip_bind(1, None).unwrap();
+        m.reconcile_static_ips().unwrap();
+        assert!(m.clone_credential(1).unwrap().proxy_url.is_none());
+        m.static_ip_bind(1, Some(1)).unwrap();
+        m.set_disabled(1, true).unwrap();
+        assert_eq!(m.static_ip_list().entries[0].status, "free");
+        m.set_disabled(1, false).unwrap();
+        let restored = m.clone_credential(1).unwrap();
+        assert!(!restored.static_ip_required && restored.proxy_url.is_none());
+        assert!(m.static_ip_list().waiting_credential_ids.is_empty());
     }
 
     #[test]
@@ -1128,7 +1205,7 @@ fn provider_policy_defaults_and_enterprise_cannot_bypass() {
     for (method, provider) in [("idc","Enterprise"),("idc","iam_sso"),("external_idp","Google"),("social","Enterprise"),("social",""),("api_key","Github")] {
         let mut c=account("x"); c.auth_method=Some(method.into()); c.provider=Some(provider.into());
         assert!(m.prepare_static_ip(&mut c).unwrap().is_none()); assert!(c.proxy_url.is_none());
-        c.proxy_url=Some("http://192.0.2.10:3000".into()); assert!(m.prepare_static_ip(&mut c).is_err());
+        c.proxy_url=Some("http://192.0.2.10:3000".into()); assert_eq!(m.prepare_static_ip(&mut c).is_ok(), is_enterprise(&c));
     }
     assert!(m.static_ip_config(None,Some(vec!["enterprise".into()])).is_err());
     m.static_ip_config(None,Some(vec!["google".into(),"builderid".into()])).unwrap();
@@ -1783,7 +1860,7 @@ fn mapped_ipv4_alias_cannot_bypass_binding_import_type_or_global_checks() {
         m.set_disabled(1,true).unwrap();assert_eq!(m.static_ip_list().entries[0].status,"releasing");
         assert!(m.static_ip_bind(2,Some(1)).is_err());drop(guard);
         assert_eq!(m.static_ip_list().entries[0].status,"free");
-        imported.provider=Some("Enterprise".into());imported.auth_method=Some("idc".into());
+        imported.provider=Some("IAM_SSO".into());imported.auth_method=Some("idc".into());
         assert!(m.prepare_static_ip(&mut imported).is_err());
         m.static_ip_bind(2,Some(1)).unwrap();
         assert_eq!(m.clone_credential(2).unwrap().proxy_url,owner.proxy_url);

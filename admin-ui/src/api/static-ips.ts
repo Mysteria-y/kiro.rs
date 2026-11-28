@@ -7,7 +7,7 @@ export interface StaticIpEntry {
   id: number; url: string; username: string | null; hasPassword: boolean; label: string | null
   enabled: boolean; status: 'releasing' | 'free' | 'occupied' | 'reserved' | 'disabled' | 'conflict' | 'global'; credentialIds: number[]
 }
-export interface StaticIpPool { autoAssign: boolean; allowedProviders: string[]; waitingCredentialIds: number[]; entries: StaticIpEntry[] }
+export interface StaticIpPool { autoAssign: boolean; allowedProviders: string[]; manualOnlyCredentialIds?: number[]; waitingCredentialIds: number[]; entries: StaticIpEntry[] }
 export const getStaticIps = async () => (await api.get<StaticIpPool>('/static-ips')).data
 export const importStaticIps = async (entries: StaticIpInput[]) => (await api.post('/static-ips', { entries })).data
 export const setStaticIpAutoAssign = async (autoAssign: boolean) => (await api.put('/static-ips/config', { autoAssign })).data

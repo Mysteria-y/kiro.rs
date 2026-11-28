@@ -8,7 +8,7 @@ import { Switch } from '@/components/ui/switch'
 import { Checkbox } from '@/components/ui/checkbox'
 import { getStaticIps, importStaticIps, setStaticIpAutoAssign, setStaticIpProviders, setStaticIpEnabled, deleteStaticIp, deleteStaticIps, bindStaticIp, type StaticIpInput, type StaticIpEntry } from '@/api/static-ips'
 import { getCredentials } from '@/api/credentials'
-import { eligibleForStaticIp } from '@/lib/static-ip-provider'
+import { canManuallyBindStaticIp } from '@/lib/static-ip-provider'
 import { parseStaticIpLines } from '@/lib/static-ip-import'
 import { extractErrorMessage } from '@/lib/utils'
 
@@ -117,7 +117,7 @@ export function StaticIpDialog({ open, onOpenChange }: { open: boolean; onOpenCh
         <div className="flex flex-wrap gap-4">{[['github', 'GitHub'], ['google', 'Google'], ['builderid', 'Builder ID']].map(([value, title]) =>
           <label key={value} className="flex items-center gap-2 text-sm"><Switch aria-label={`${title} 使用静态 IP`} checked={pool.data?.allowedProviders.includes(value) ?? false} disabled={editsDisabled}
             onCheckedChange={enabled => void changeProvider(value, enabled)} />{title}</label>)}</div>
-        <p className="text-xs text-muted-foreground">默认允许 GitHub、Google、Builder ID 个人账号。Enterprise、IAM SSO、Entra ID、API Key 和未知类型不分配。关闭某类型会释放该类型已有的静态 IP，账号恢复全局代理或直连；若仍有请求，需等请求结束后再关闭。</p>
+        <p className="text-xs text-muted-foreground">默认允许 GitHub、Google、Builder ID 个人账号。Enterprise 可手动绑定空闲 IP。IAM SSO、Entra ID、API Key 和未知类型不分配。关闭某类型会释放该类型已有的静态 IP，账号恢复全局代理或直连；若仍有请求，需等请求结束后再关闭。</p>
         <p className="text-xs text-muted-foreground">异常账号恢复后会重新领取空闲 IP；没有空闲 IP 时暂停调用，不会借用其他账号的地址。关闭自动分配不会取消这项恢复保护。</p>
         {!!pool.data?.waitingCredentialIds.length && <p className="text-sm text-amber-600">等待空闲 IP 的账号：{pool.data.waitingCredentialIds.map(id => `#${id}`).join('、')}</p>}
       </div>
@@ -158,7 +158,7 @@ export function StaticIpDialog({ open, onOpenChange }: { open: boolean; onOpenCh
         <p className="text-xs text-muted-foreground">{ip.label ? `${ip.label} · ` : ''}{ip.username ? `用户名：${ip.username}` : '无用户名'} · 密码{ip.hasPassword ? '已配置' : '未配置'}</p>
         {ip.credentialIds.map(id => <div key={id} className="flex gap-2 justify-between items-center text-sm"><span>账号 #{id} {credentials.data?.credentials.find(c => c.id === id)?.email ?? ''}</span><Button size="sm" variant="outline" disabled={editsDisabled} onClick={() => { if (window.confirm('解除后，该账号会恢复原来的全局代理或直连。确定解除静态 IP 绑定？')) void run(() => bindStaticIp(id, null), '已解除绑定，IP 可重新分配') }}>解除绑定</Button></div>)}
         {ip.status === 'free' && <div className="flex gap-2"><select aria-label={`静态 IP ${ip.id} 绑定账号`} className="border rounded bg-background p-1 text-sm min-w-0 flex-1" value={selected[ip.id] ?? ''} disabled={editsDisabled} onChange={e => setSelected({ ...selected, [ip.id]: e.target.value })}>
-          <option value="">选择现有账号（可选）</option>{credentials.data?.credentials.filter(c => !c.disabled && eligibleForStaticIp(c, pool.data?.allowedProviders ?? [])).map(c => <option key={c.id} value={c.id}>#{c.id} {c.email ?? ''}</option>)}</select>
+          <option value="">选择现有账号（可选）</option>{credentials.data?.credentials.filter(c => !c.disabled && canManuallyBindStaticIp(c, pool.data)).map(c => <option key={c.id} value={c.id}>#{c.id} {c.email ?? ''}</option>)}</select>
           <Button size="sm" variant="outline" disabled={editsDisabled || !selected[ip.id]} onClick={() => void run(() => bindStaticIp(Number(selected[ip.id]), ip.id), '静态 IP 已绑定到账号')}>绑定账号</Button></div>}
         <div className="flex gap-2"><Button size="sm" variant="ghost" disabled={editsDisabled || ip.status === 'reserved'} onClick={() => void run(() => setStaticIpEnabled(ip.id, !ip.enabled), ip.enabled ? '已暂停新分配，已有绑定保留' : '已允许分配')}>{ip.enabled ? '暂停分配' : '允许分配'}</Button>
           <Button size="sm" variant="ghost" className="text-destructive" disabled={editsDisabled || !canDelete(ip)} onClick={() => { if (window.confirm('确定从静态 IP 库删除这条空闲代理？')) void run(() => deleteStaticIp(ip.id), '静态 IP 已删除') }}>删除</Button></div>

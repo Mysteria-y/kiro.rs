@@ -3889,7 +3889,7 @@ impl AdminService {
             return ProxyRotationResponse::default();
         }
 
-        let available = self.proxy_pool.assignable_urls();
+        let available = self.token_manager.shared_proxy_targets(self.proxy_pool.assignable_urls());
         let credentials = self.token_manager.credential_proxy_snapshot();
 
         let mut result = ProxyRotationResponse::default();
@@ -3902,7 +3902,7 @@ impl AdminService {
 
         for cred in &credentials {
             // 已禁用的凭据不参与调度，轮换它的代理没有意义，也不该产生告警
-            if cred.disabled {
+            if cred.disabled || cred.skip_auto_rotation {
                 continue;
             }
             let update = |target| ProxyRotationUpdate {
@@ -4051,7 +4051,7 @@ impl AdminService {
         &self,
         credential_ids: Option<Vec<u64>>,
     ) -> Result<AssignRoundRobinResponse, AdminServiceError> {
-        let urls = self.proxy_pool.assignable_urls();
+        let urls = self.token_manager.shared_proxy_targets(self.proxy_pool.assignable_urls());
         if urls.is_empty() {
             return Err(AdminServiceError::InvalidRequest(
                 "没有可用代理（需已启用且健康检查未失败）".to_string(),
@@ -4072,21 +4072,7 @@ impl AdminService {
         let mut assigned = 0;
         for (i, cred_id) in target_ids.iter().enumerate() {
             let url = urls[i % urls.len()].clone();
-            if self
-                .token_manager
-                .update_credential(
-                    *cred_id,
-                    None,
-                    Some(Some(url)),
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                )
-                .is_ok()
-            {
+            if self.token_manager.assign_shared_proxy(*cred_id, url).unwrap_or(false) {
                 assigned += 1;
             }
         }

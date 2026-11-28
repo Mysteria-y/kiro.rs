@@ -1259,6 +1259,7 @@ struct StatsEntry {
 /// 单个凭据的代理使用状态，供代理自动检测与轮换使用。
 #[derive(Clone)]
 pub struct CredentialProxySnapshot {
+    pub skip_auto_rotation: bool,
     /// 凭据唯一 ID
     pub id: u64,
     /// 实际在用的代理 URL；`None` 表示当前直连
@@ -6140,6 +6141,7 @@ impl MultiTokenManager {
             .lock()
             .iter()
             .map(|entry| CredentialProxySnapshot {
+                skip_auto_rotation: entry.credentials.static_ip_required || static_ips::is_enterprise(&entry.credentials),
                 id: entry.id,
                 in_use_proxy_url: entry
                     .credentials
@@ -6167,6 +6169,7 @@ impl MultiTokenManager {
         }
 
         let mut changed_ids = Vec::new();
+        let static_store = self.static_ips.lock();
         let _persist_guard = self.persist_lock.lock();
         let _global_proxy_guard = self.proxy.lock();
         let mut entries = self.entries.lock();
@@ -6175,7 +6178,8 @@ impl MultiTokenManager {
                 .iter()
                 .find(|entry| entry.id == update.id)
                 .ok_or_else(|| anyhow::anyhow!("凭据 #{} 已不存在", update.id))?;
-            if entry.disabled
+            if entry.disabled || entry.credentials.static_ip_required || static_ips::is_enterprise(&entry.credentials)
+                || static_store.contains(update.target.as_deref())
                 || entry.proxy_generation != update.generation
                 || self.proxy_generation.load(Ordering::SeqCst) != update.global_generation
             {
