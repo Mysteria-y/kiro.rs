@@ -328,6 +328,7 @@ pub struct CredentialDistribution {
     pub cache_creation_tokens: u64,
     pub cache_read_tokens: u64,
     pub errors: u64,
+    pub credits: f64,
 }
 
 #[derive(Debug, Default, Clone, Copy, Serialize, PartialEq, Eq)]
@@ -623,6 +624,7 @@ impl UsageAggregator {
                 cache_creation_tokens: stats.cache_creation_tokens,
                 cache_read_tokens: stats.cache_read_tokens,
                 errors: stats.errors,
+                credits: stats.credits,
             })
             .collect();
         out.sort_by(|a, b| b.calls.cmp(&a.calls));
@@ -1137,6 +1139,7 @@ mod tests {
             rec.input_tokens = input;
             rec.cache_creation_tokens = write;
             rec.cache_read_tokens = read;
+            rec.credits = write as f64 / 100.0;
             agg.ingest_at(&rec, now);
         }
         let window = StatsQueryWindow {
@@ -1158,15 +1161,18 @@ mod tests {
         let json = serde_json::to_value(five).unwrap();
         assert_eq!(json["cacheCreationTokens"], 110);
         assert_eq!(json["cacheReadTokens"], 990);
+        assert!((five.credits - 1.1).abs() < 1e-12);
         let key_rows = agg.query_by_credential(window, Some(1), None);
         let five = key_rows.iter().find(|row| row.credential_id == 5).unwrap();
         assert_eq!(
             (five.cache_creation_tokens, five.cache_read_tokens),
             (100, 900)
         );
+        assert_eq!(five.credits, 1.0);
         let allowed = [6].into_iter().collect();
         let group_rows = agg.query_by_credential(window, None, Some(&allowed));
         assert_eq!(group_rows.len(), 1);
+        assert_eq!(group_rows[0].credits, 0.5);
         assert_eq!(
             (
                 group_rows[0].credential_id,

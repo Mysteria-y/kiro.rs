@@ -90,7 +90,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { CredentialCard, profileShortId } from "@/components/credential-card";
 import { AccountCacheSummary } from "@/components/credential-cache-stats";
-import { useCredentialCacheStats } from "@/hooks/use-stats";
+import { useByCredential, useCredentialCacheStats } from "@/hooks/use-stats";
 import type { CredentialDistribution, StatsRange } from "@/types/api";
 import { AddCredentialDialog } from "@/components/add-credential-dialog";
 import { BatchImportDialog } from "@/components/batch-import-dialog";
@@ -525,6 +525,12 @@ function DashboardContent({ onLogout, embedded = false }: DashboardProps) {
   const setPriority = useSetPriority();
   const { data: updateCheck } = useUpdateCheck();
   const { data: failureStatsMap } = useFailureStats();
+  const usageQuery = useByCredential({ range: "30d", granularity: "day" });
+  const usageByCredential = useMemo(
+    () => new Map(usageQuery.data?.map(row => [row.credentialId, row])),
+    [usageQuery.data],
+  );
+  const usageStatus = usageQuery.isError ? "error" : usageQuery.data ? "ready" : "loading";
   const {
     data: credentialActivity,
     isPending: loadingActivity,
@@ -595,6 +601,8 @@ function DashboardContent({ onLogout, embedded = false }: DashboardProps) {
     if (q) {
       out = out.filter(
         (c) =>
+          q === String(c.id) ||
+          q === `#${c.id}` ||
           (c.sourceChannel ?? "").toLowerCase().includes(q) ||
           (c.email ?? "").toLowerCase().includes(q),
       );
@@ -891,6 +899,7 @@ function DashboardContent({ onLogout, embedded = false }: DashboardProps) {
 
   const handleRefresh = () => {
     refetch();
+    usageQuery.refetch();
     refreshActivity();
     cacheQuery.refetch();
     toast.success("已刷新凭据列表");
@@ -2037,8 +2046,7 @@ function DashboardContent({ onLogout, embedded = false }: DashboardProps) {
           <div className="flex w-full flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center">
             {/* 筛选器 — 左（移动端两列网格并排，桌面端内联） */}
             <div className="grid w-full grid-cols-2 gap-2 sm:flex sm:w-auto sm:flex-wrap sm:items-center">
-              {/* 模糊搜索：来源渠道（备注）/ 邮箱；移动端整行、桌面端 210px */}
-              <div className="relative col-span-2 sm:col-span-1 sm:w-[210px]">
+              <div className="relative col-span-2 sm:col-span-1 sm:w-[220px]">
                 <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground opacity-80" />
                 <input
                   ref={searchInputRef}
@@ -2046,7 +2054,8 @@ function DashboardContent({ onLogout, embedded = false }: DashboardProps) {
                   autoComplete="off"
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="搜索来源渠道 / 备注 / 邮箱"
+                  aria-label="按编号、邮箱或来源渠道搜索凭证"
+                  placeholder="搜索 #编号 / 邮箱 / 来源"
                   className="h-8 w-full rounded-md border border-border bg-card pl-8 pr-7 text-xs placeholder:text-muted-foreground/60 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring sm:text-xs"
                 />
                 {searchQuery ? (
@@ -2833,6 +2842,8 @@ function DashboardContent({ onLogout, embedded = false }: DashboardProps) {
                       loadingBalance={loadingBalanceIds.has(credential.id)}
                       onRefreshBalance={handleRefreshBalance}
                       failureStats={failureStatsMap?.[String(credential.id)]}
+                      usage={usageByCredential.get(credential.id)}
+                      usageStatus={usageStatus}
                       activity={credentialActivity
                         ? credentialActivity[String(credential.id)] ?? EMPTY_CREDENTIAL_ACTIVITY
                         : undefined}

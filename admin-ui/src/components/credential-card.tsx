@@ -89,6 +89,8 @@ interface CredentialCardProps {
   onRefreshBalance: (id: number) => void | Promise<void>;
   /** 该凭据的失败分类计数（来自 trace 聚合）；无数据时回退 totalFailureCount */
   failureStats?: { auth: number; throttle: number; other: number };
+  usage?: CredentialDistribution;
+  usageStatus: "loading" | "error" | "ready";
   activity?: CredentialActivity;
   loadingActivity?: boolean;
   activityError?: boolean;
@@ -106,6 +108,9 @@ interface CredentialCardProps {
   privacyMode?: boolean;
   metadataSchema?: CredentialMetadataSchema;
 }
+
+const creditNumber = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 7 });
+const credentialIdClass = "rounded bg-muted px-1.5 py-0.5 font-semibold text-foreground";
 
 function formatLastUsed(lastUsedAt: string | null): string {
   if (!lastUsedAt) return "从未使用";
@@ -336,6 +341,8 @@ function CredentialCardImpl({
   loadingBalance,
   onRefreshBalance,
   failureStats,
+  usage,
+  usageStatus,
   activity,
   loadingActivity = false,
   activityError = false,
@@ -355,6 +362,30 @@ function CredentialCardImpl({
   const displayProxyUrl = privacyMode ? "地址已隐藏" : maskProxyUrl(credential.proxyUrl ?? "");
   const displaySourceChannel = privacyMode ? "已隐藏" : credential.sourceChannel;
   const privacyActionHint = "隐私防护已开启，请先关闭防护再查看或编辑账号明文信息";
+  const credits = usage?.credits ?? 0;
+  const recordedUsage = !preview && (
+    <span className="flex flex-wrap items-baseline gap-x-2 text-[11px] text-muted-foreground">
+      <span title="本实例近 30 天保留的调用记录，积分由上游在响应中上报">
+        近 30 天调用消耗
+      </span>
+      {usageStatus === "loading" ? (
+        <span>加载中…</span>
+      ) : usageStatus === "error" ? (
+        <span>读取失败</span>
+      ) : usage ? (
+        <>
+          <span className="console-num font-semibold text-foreground">
+            {credits > 0
+              ? `${credits < 0.0000001 ? "<0.0000001" : creditNumber.format(credits)} 积分`
+              : "无积分记录"}
+          </span>
+          <span className="console-num">{usage.calls.toLocaleString("zh-CN")} 次请求</span>
+        </>
+      ) : (
+        <span>无调用记录</span>
+      )}
+    </span>
+  );
   const displayedActivity = preview || activityError ? undefined : activity;
   const activityUnavailable = preview
     ? "开发预览不参与请求统计"
@@ -865,7 +896,7 @@ function CredentialCardImpl({
 
       <div className="min-w-0 flex-1">
         <div className="flex items-center gap-2 text-sm font-medium leading-5">
-          <CredentialLabel id={credential.id} email={displayEmail} />
+          <CredentialLabel id={credential.id} email={displayEmail} idClassName={credentialIdClass} />
         </div>
         <div className="mt-1 flex min-w-0 items-center gap-1.5 overflow-hidden [&>*]:shrink-0">
           {statusBadges}
@@ -891,6 +922,7 @@ function CredentialCardImpl({
         <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-muted-foreground">
           {activityStats}
         </div>
+        <div className="mt-1">{recordedUsage}</div>
         <div className="mt-2 select-text"><CredentialCacheMetric stats={cacheStats} range={cacheRange} loading={loadingCacheStats} failed={cacheStatsError} stale={cacheStatsStale} compact /></div>
       </div>
 
@@ -1182,7 +1214,7 @@ function CredentialCardImpl({
                     <CredentialLabel
                       id={credential.id}
                       email={displayEmail}
-                      showId={false}
+                      idClassName={credentialIdClass}
                       className="flex min-w-0 items-baseline gap-1.5 text-sm leading-6 [&>span:last-child]:min-w-0 [&>span:last-child]:truncate"
                     />
                   </CardTitle>
@@ -1403,6 +1435,7 @@ function CredentialCardImpl({
             )}
 
             <div className="mt-auto flex flex-col gap-2 border-t border-border/40 pt-2.5">
+              {recordedUsage}
 
               {loadingBalance ? (
                 <div role="status" className="flex min-h-16 items-center justify-center gap-2 text-xs text-muted-foreground">
@@ -1433,7 +1466,7 @@ function CredentialCardImpl({
                   </div>
                   <Progress value={balance.usagePercentage} className="h-1" aria-label="额度已用比例" />
                   <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 text-[10px] leading-4 tabular-nums text-muted-foreground">
-                    <span>已用 ${formatNumber(balance.currentUsage)} <span className="ml-1">{balance.usagePercentage.toFixed(1)}%</span></span>
+                    <span>账号已用 ${formatNumber(balance.currentUsage)} <span className="ml-1">{balance.usagePercentage.toFixed(1)}%</span></span>
                     <span>额度 ${formatNumber(balance.usageLimit)}</span>
                     <span title={balance.nextResetAt ? new Date(balance.nextResetAt * 1000).toLocaleString("zh-CN") : undefined}>
                       重置 {formatResetDate(balance.nextResetAt)}

@@ -668,6 +668,8 @@ export interface CredentialDistribution {
   cacheCreationTokens?: number
   cacheReadTokens?: number
   errors: number
+  /** 本实例记录的上游计费积分；旧服务可能缺少此字段。 */
+  credits?: number
 }
 
 export interface KeyDistribution {
