@@ -1,8 +1,8 @@
-import { parseCredentialImport, normalizeImportExpiresAt, selectImportProxy } from '@/lib/credential-import'
+import { parseCredentialImport, normalizeImportExpiresAt } from '@/lib/credential-import'
 import type { CredentialTraffic } from '@/api/traffic'
 import { useRef, useState } from 'react'
 import { toast } from 'sonner'
-import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { useQueryClient } from '@tanstack/react-query'
 import { CheckCircle2, XCircle, AlertCircle, Loader2 } from 'lucide-react'
 import {
   Dialog,
@@ -15,7 +15,6 @@ import { Button } from '@/components/ui/button'
 import { useCredentials } from '@/hooks/use-credentials'
 import {
   batchImportCredentials,
-  getProxyPool,
   type BatchImportItemEvent,
   type BatchImportSummary,
 } from '@/api/credentials'
@@ -90,11 +89,6 @@ export function BatchImportDialog({ open, onOpenChange }: BatchImportDialogProps
 
   const { data: existingCredentials } = useCredentials()
   const queryClient = useQueryClient()
-  const { data: proxyPool } = useQuery({
-    queryKey: ['proxy-pool'],
-    queryFn: getProxyPool,
-    enabled: open,
-  })
 
   const resetForm = () => {
     setJsonInput('')
@@ -151,8 +145,6 @@ export function BatchImportDialog({ open, onOpenChange }: BatchImportDialogProps
       )
 
       // 可用的代理池条目（用于无代理凭据的随机分配）
-      const enabledProxies = proxyPool?.proxies.filter(p => p.enabled) ?? []
-
       // 本地预处理：代理分配 + 去重 + 校验 + 构造请求。
       // 不通过的行直接标终态；通过的收集进 toImport，记录其原始下标，
       // 以便把服务端 SSE 事件（按 toImport 内位置返回 index）映射回对应行。
@@ -215,7 +207,7 @@ export function BatchImportDialog({ open, onOpenChange }: BatchImportDialogProps
               traffic: cred.traffic,
               endpoint: cred.endpoint?.trim() || undefined,
               email: cred.email?.trim() || undefined,
-              ...selectImportProxy(enabledProxies, 'api_key', undefined, cred.proxyUrl),
+              proxyUrl: cred.proxyUrl?.trim() || undefined,
               proxyUsername: cred.proxyUsername?.trim() || undefined,
               proxyPassword: cred.proxyPassword?.trim() || undefined,
               metadata,
@@ -276,7 +268,7 @@ export function BatchImportDialog({ open, onOpenChange }: BatchImportDialogProps
               traffic: cred.traffic,
               endpoint: cred.endpoint?.trim() || undefined,
               email: cred.email?.trim() || undefined,
-              ...selectImportProxy(enabledProxies, authMethod, cred.provider, cred.proxyUrl),
+              proxyUrl: cred.proxyUrl?.trim() || undefined,
               proxyUsername: cred.proxyUsername?.trim() || undefined,
               proxyPassword: cred.proxyPassword?.trim() || undefined,
               metadata,

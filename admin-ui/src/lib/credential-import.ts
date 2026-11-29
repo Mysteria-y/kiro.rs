@@ -1,20 +1,3 @@
-/** Enterprise imports use the server's default route unless the operator supplied a proxy. */
-export function selectImportProxy(
-  enabledProxies: readonly { url: string }[],
-  authMethod: 'idc' | 'social' | 'external_idp' | 'api_key',
-  provider?: string,
-  explicitUrl?: string,
-) {
-  const proxyUrl = explicitUrl?.trim() || undefined
-  const enterprise = authMethod === 'external_idp' ||
-    (authMethod === 'idc' && ['enterprise', 'iam_sso', 'iam-sso'].includes(provider?.trim().toLowerCase() ?? ''))
-  if (proxyUrl || enterprise || enabledProxies.length === 0) {
-    return { proxyUrl, proxyAutoAssigned: false }
-  }
-  const selected = enabledProxies[Math.floor(Math.random() * enabledProxies.length)]
-  return { proxyUrl: selected.url, proxyAutoAssigned: true }
-}
-
 /** Imported subscription is a cached title; it never creates a manual traffic-tier override. */
 export function importedSubscriptionTitle(account: Record<string, unknown>): string | undefined {
   if (typeof account.subscriptionTitle === 'string' && account.subscriptionTitle.trim()) return account.subscriptionTitle.trim()

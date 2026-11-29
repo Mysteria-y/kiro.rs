@@ -1,9 +1,9 @@
-import { importedSubscriptionTitle, selectImportProxy } from '@/lib/credential-import'
+import { importedSubscriptionTitle } from '@/lib/credential-import'
 import { normalizeKamAccount } from '@/lib/kam-import'
 import type { CredentialTraffic } from '@/api/traffic'
 import { useState, useMemo, useRef } from 'react'
 import { toast } from 'sonner'
-import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { useQueryClient } from '@tanstack/react-query'
 import { CheckCircle2, XCircle, AlertCircle, Loader2, Upload } from 'lucide-react'
 import {
   Dialog,
@@ -16,7 +16,6 @@ import { Button } from '@/components/ui/button'
 import { useCredentials } from '@/hooks/use-credentials'
 import {
   batchImportCredentials,
-  getProxyPool,
   type BatchImportItemEvent,
   type BatchImportSummary,
 } from '@/api/credentials'
@@ -152,11 +151,6 @@ export function KamImportDialog({ open, onOpenChange }: KamImportDialogProps) {
 
   const { data: existingCredentials } = useCredentials()
   const queryClient = useQueryClient()
-  const { data: proxyPool } = useQuery({
-    queryKey: ['proxy-pool'],
-    queryFn: getProxyPool,
-    enabled: open,
-  })
 
   const resetForm = () => {
     setJsonInput('')
@@ -273,8 +267,6 @@ export function KamImportDialog({ open, onOpenChange }: KamImportDialogProps) {
           .filter((hash): hash is string => Boolean(hash)) || []
       )
 
-      const enabledProxies = proxyPool?.proxies.filter(p => p.enabled) ?? []
-
       // 本地预处理：跳过 error 账号、去重、校验、构造请求。
       // 通过的收集进 toImport（记录原始下标），不通过的行直接标终态。
       const toImport: { index: number; req: AddCredentialRequest }[] = []
@@ -346,7 +338,6 @@ export function KamImportDialog({ open, onOpenChange }: KamImportDialogProps) {
             machineId: account.machineId?.trim() || undefined,
             traffic: account.traffic,
             email: account.email?.trim() || undefined,
-            ...selectImportProxy(enabledProxies, authMethod, provider),
           },
         })
       }

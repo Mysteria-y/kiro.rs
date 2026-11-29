@@ -1,4 +1,4 @@
-import { parseCredentialImport, importedSubscriptionTitle, normalizeImportExpiresAt, selectImportProxy } from '../src/lib/credential-import'
+import { parseCredentialImport, importedSubscriptionTitle, normalizeImportExpiresAt } from '../src/lib/credential-import'
 import { expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import { normalizeImportAuthMethod, sha256Hex, extractErrorMessage } from '../src/lib/utils'
@@ -18,7 +18,7 @@ export async function importRequests(kind:'batch'|'kam', input:unknown, pool=tru
   const captured:AddCredentialRequest[]=[];const errors:string[]=[]
   const args={jsonInput:JSON.stringify(raw ? input : [input]),skipErrorAccounts:true,
     existingCredentials:{credentials:[]},proxyPool:{proxies:pool?[{enabled:true,url:ordinary}]:[]},
-    selectImportProxy,parseCredentialImport,importedSubscriptionTitle,normalizeImportExpiresAt,normalizeImportAuthMethod,sha256Hex,extractErrorMessage,metadataFieldDefault,metadataFieldValues,normalizeKamAccount,
+    parseCredentialImport,importedSubscriptionTitle,normalizeImportExpiresAt,normalizeImportAuthMethod,sha256Hex,extractErrorMessage,metadataFieldDefault,metadataFieldValues,normalizeKamAccount,
     setImporting:()=>{},setProgress:()=>{},setCurrentProcessing:()=>{},setResults:()=>{},updateResult:()=>{},
     abortRef:{current:null},queryClient:{invalidateQueries:async()=>{}},
     toast:{error:(s:string)=>errors.push(s),success:()=>{},warning:()=>{},info:()=>{}},
@@ -31,31 +31,34 @@ for(const provider of ['Github',' Google ','BuilderID']) test(`ordinary batch pr
  const input={...personal(provider),...(provider==='BuilderID'?{clientId:'client',clientSecret:'secret'}:{})}
  const {captured,errors}=await importRequests('batch',input)
  expect(errors).toEqual([]);expect(captured[0].provider).toBe(provider.trim())
- expect(captured[0].proxyUrl).toBe(ordinary);expect(captured[0].proxyAutoAssigned).toBe(true)
+ expect(captured[0].proxyUrl).toBeUndefined();expect(captured[0].proxyAutoAssigned).toBeUndefined()
  expect(captured[0].traffic).toEqual(input.traffic)
 })
 for(const kind of ['batch','kam'] as const) {
- test(`${kind} marks only automatic pool selections as fallback`,async()=>{
+ test(`${kind} uses the default import route even when the shared pool has entries`,async()=>{
   const {captured,errors}=await importRequests(kind,personal())
-  expect(errors).toEqual([]);expect(captured[0]).toMatchObject({provider:'Github',proxyUrl:ordinary,proxyAutoAssigned:true})
+  expect(errors).toEqual([]);expect(captured[0].provider).toBe('Github')
+  expect(captured[0].proxyUrl).toBeUndefined();expect(captured[0].proxyAutoAssigned).toBeUndefined()
   const empty=await importRequests(kind,personal(),false)
   expect(empty.errors).toEqual([]);expect(empty.captured[0].proxyUrl).toBeUndefined()
-  expect(empty.captured[0].proxyAutoAssigned).toBe(false)
+  expect(empty.captured[0].proxyAutoAssigned).toBeUndefined()
  })
 }
 for(const proxyUrl of ['direct','http://127.0.0.8:3000']) test(`explicit ${proxyUrl} and its authentication stay explicit`,async()=>{
  const {captured}=await importRequests('batch',{...personal(),proxyUrl,proxyUsername:'user',proxyPassword:'pass'})
- expect(captured[0]).toMatchObject({proxyUrl,proxyUsername:'user',proxyPassword:'pass',proxyAutoAssigned:false})
+ expect(captured[0]).toMatchObject({proxyUrl,proxyUsername:'user',proxyPassword:'pass'})
+ expect(captured[0].proxyAutoAssigned).toBeUndefined()
 })
-test('KAM nested identities preserve provider and traffic while marking a pool fallback',async()=>{
+test('KAM nested identities preserve provider and traffic with no implicit proxy',async()=>{
  const {captured,errors}=await importRequests('kam',{idp:'Google',credentials:{refreshToken:personal().refreshToken,authMethod:'social'},traffic:{rpm:0}})
- expect(errors).toEqual([]);expect(captured[0]).toMatchObject({provider:'Google',proxyAutoAssigned:true,traffic:{rpm:0}})
+ expect(errors).toEqual([]);expect(captured[0]).toMatchObject({provider:'Google',traffic:{rpm:0}})
+ expect(captured[0].proxyUrl).toBeUndefined();expect(captured[0].proxyAutoAssigned).toBeUndefined()
 })
-test('API keys and unknown identities keep their original method and shared pool fallback',async()=>{
+test('API keys and unknown identities keep their original method without an automatic shared proxy',async()=>{
  const a=await importRequests('batch',{kiroApiKey:'fixture-key',authMethod:'api_key',provider:'Github'})
- expect(a.captured[0]).toMatchObject({authMethod:'api_key',proxyUrl:ordinary,proxyAutoAssigned:true})
+ expect(a.captured[0].authMethod).toBe('api_key');expect(a.captured[0].proxyUrl).toBeUndefined()
  const b=await importRequests('batch',{refreshToken:personal().refreshToken})
- expect(b.captured[0].provider).toBeUndefined();expect(b.captured[0].proxyUrl).toBe(ordinary)
+ expect(b.captured[0].provider).toBeUndefined();expect(b.captured[0].proxyUrl).toBeUndefined()
 })
 
 for (const flat of [false,true]) for (const pool of [false,true]) {
@@ -66,8 +69,8 @@ for (const flat of [false,true]) for (const pool of [false,true]) {
   expect(errors).toEqual([]);expect(captured).toHaveLength(1)
   expect(captured[0].provider).toBe('Unknown')
   expect(captured[0].traffic).toEqual({rpm:0})
-  expect(captured[0].proxyUrl).toBe(pool?ordinary:undefined)
-  expect(captured[0].proxyAutoAssigned).toBe(pool)
+  expect(captured[0].proxyUrl).toBeUndefined()
+  expect(captured[0].proxyAutoAssigned).toBeUndefined()
  })
 }
 test('KAM keeps explicit providers and external idp compatibility',async()=>{
@@ -150,7 +153,7 @@ for (const kind of ['kam', 'batch'] as const) {
       expect(errors).toEqual([])
       expect(captured).toHaveLength(1)
       expect(captured[0].proxyUrl).toBeUndefined()
-      expect(captured[0].proxyAutoAssigned).toBe(false)
+      expect(captured[0].proxyAutoAssigned).toBeUndefined()
     }
   })
 }

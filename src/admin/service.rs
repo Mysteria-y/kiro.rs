@@ -6186,6 +6186,7 @@ mod static_waiting_import_tests {
             Box::pin(async move {
                 // Initialization must see the original route, never a static binding.
                 assert!(!c.static_ip_required && c.proxy_url.is_none() && proxy.is_none());
+                assert!(c.proxy_username.is_none() && c.proxy_password.is_none());
                 assert!(weak.upgrade().unwrap().static_ip_list().entries.iter().all(|ip| !ip.credential_ids.contains(&c.id.unwrap_or(0))));
                 count.fetch_add(1,Ordering::SeqCst);
                 c.access_token=Some("refreshed-access".into());
@@ -6302,7 +6303,15 @@ mod static_waiting_import_tests {
             *service.test_balance_fetcher.lock()=Some(Arc::new(|_| panic!("must use initial balance even without IP")));
             let mut ids=vec![];
             for n in 0..5 {
-                let result=service.import_one_credential(request(n),verify).await;
+                let mut import_request = request(n);
+                if n % 2 == 0 {
+                    import_request.proxy_auto_assigned = true;
+                    let proxy_host = if n == 0 { "192.0.2.1" } else { "192.0.2.250" };
+                    import_request.proxy_url = Some(format!("http://{proxy_host}:3000"));
+                    import_request.proxy_username = Some("fixture-user".into());
+                    import_request.proxy_password = Some("fixture-password".into());
+                }
+                let result=service.import_one_credential(import_request,verify).await;
                 assert!(!result.rolled_back && result.error.is_none());
                 assert!(matches!(result.status,ImportStatus::Verified|ImportStatus::Waiting));
                 let id=result.credential_id.unwrap(); ids.push(id);

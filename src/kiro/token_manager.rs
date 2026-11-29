@@ -5000,14 +5000,21 @@ impl MultiTokenManager {
             }
         }
 
-        // Determine eligibility without changing the normal import route. Static IPs
-        // control scheduling only AFTER refresh and the initial subscription/quota query.
+        // Older import clients may still send a shared proxy picked by the UI.
+        // Keep initial validation on the configured default route unless the
+        // operator explicitly supplied a proxy. Auto-assigned static IPs are
+        // allocated only after the credential and its initial balance are saved.
+        if proxy_auto_assigned {
+            new_cred.proxy_url = None;
+            new_cred.proxy_username = None;
+            new_cred.proxy_password = None;
+        }
         let mut post_import = new_cred.clone();
-        let queued_static_ip = self.queue_static_ip_import(&mut post_import, proxy_auto_assigned);
+        let queued_static_ip = self.queue_static_ip_import(&mut post_import, false);
         let static_reservation = if queued_static_ip {
             self.prepare_normal_import(&new_cred)?
         } else {
-            self.prepare_static_ip_with_proxy_origin(&mut new_cred, proxy_auto_assigned)?
+            self.prepare_static_ip_with_proxy_origin(&mut new_cred, false)?
         };
 
         // 3. 验证凭据有效性（API Key 无需网络刷新）

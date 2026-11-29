@@ -244,7 +244,7 @@ export interface AddCredentialRequest {
   apiRegion?: string
   machineId?: string
   proxyUrl?: string
-  /** 自动选取的共享代理仅作备用，允许后端优先分配静态 IP。 */
+  /** 旧版导入客户端标记。后端会忽略带此标记的代理。 */
   proxyAutoAssigned?: boolean
   proxyUsername?: string
   proxyPassword?: string

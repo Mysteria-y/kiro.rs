@@ -329,7 +329,7 @@ pub struct AddCredentialRequest {
     /// 凭据级代理 URL（可选，特殊值 "direct" 表示不使用代理）
     pub proxy_url: Option<String>,
 
-    /// 界面自动选取的共享代理，只作为静态 IP 不适用时的备用。
+    /// 兼容旧版导入客户端。为 true 时，忽略客户端自动选择的代理及其认证信息。
     #[serde(default)]
     pub proxy_auto_assigned: bool,
 
