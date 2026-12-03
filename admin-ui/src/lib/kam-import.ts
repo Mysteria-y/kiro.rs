@@ -43,6 +43,10 @@ export function normalizeKamAccount(item: unknown): unknown {
       machineId,
       traffic: obj.traffic,
       credentials: {
+        proxyUrl: obj.proxyUrl,
+        proxyUsername: obj.proxyUsername,
+        proxyPassword: obj.proxyPassword,
+        proxyAutoAssigned: obj.proxyAutoAssigned,
         refreshToken: obj.refreshToken,
         accessToken,
         profileArn,

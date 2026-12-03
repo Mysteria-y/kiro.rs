@@ -58,7 +58,7 @@ where F: FnMut() -> Fut, Fut: std::future::Future<Output = anyhow::Result<T>> {
 pub mod static_ips;
 use static_ips::StaticIpStore;
 
-use super::traffic::{CredentialTraffic, EffectiveLimits, TrafficPolicies, TrafficStatus, TrafficPermit};
+use super::traffic::{AccountTier, CredentialTraffic, EffectiveLimits, TrafficPolicies, TrafficStatus, TrafficPermit};
 use anyhow::bail;
 use chrono::{DateTime, Duration, Utc};
 use parking_lot::{Mutex, RwLock};
@@ -4918,29 +4918,42 @@ impl MultiTokenManager {
 
     #[cfg(test)]
     pub(crate) async fn add_credential_with_proxy_origin(self: &Arc<Self>, new_cred: KiroCredentials, proxy_auto_assigned: bool) -> anyhow::Result<u64> {
-        let imported = self.import_credential_with_metadata(new_cred, proxy_auto_assigned).await?;
+        let imported = self.import_credential_with_metadata(new_cred, proxy_auto_assigned, false).await?;
         let id = imported.id;
         drop(imported);
         self.reconcile_static_ips_logged();
         Ok(id)
     }
 
-    async fn initialize_personal_import(&self, credentials: &KiroCredentials, proxy: Option<&ProxyConfig>)
-        -> anyhow::Result<(KiroCredentials, UsageLimitsResponse)> {
+    async fn initialize_default_route_import(&self, credentials: &KiroCredentials, proxy: Option<&ProxyConfig>, require_usage: bool)
+        -> anyhow::Result<(KiroCredentials, Option<UsageLimitsResponse>)> {
         #[cfg(test)]
         {
             let initializer = self.test_import_initializer.lock().clone();
             if let Some(initializer) = initializer {
-                return initializer(credentials.clone(), proxy.cloned()).await;
+                return initializer(credentials.clone(), proxy.cloned()).await.map(|(c, usage)| (c, Some(usage)));
             }
         }
-        let refreshed = retry_import_network("刷新 Token", || refresh_token(credentials, &self.config, proxy)).await?;
-        let token = refreshed.access_token.as_deref().ok_or_else(|| anyhow::anyhow!("刷新后无 access_token"))?;
-        let usage = retry_import_network("查询订阅和额度", || get_usage_limits(&refreshed, &self.config, token, proxy)).await?;
+        let refreshed = if credentials.is_api_key_credential() {
+            credentials.clone()
+        } else {
+            retry_import_network("刷新 Token", || refresh_token(credentials, &self.config, proxy)).await?
+        };
+        let token = if refreshed.is_api_key_credential() {
+            refreshed.kiro_api_key.as_deref()
+        } else {
+            refreshed.access_token.as_deref()
+        }.ok_or_else(|| anyhow::anyhow!("缺少用于查询订阅的认证令牌"))?;
+        let usage = if require_usage {
+            Some(retry_import_network("查询订阅和额度", || get_usage_limits(&refreshed, &self.config, token, proxy)).await?)
+        } else {
+            // Ordinary imports historically allow a successful refresh even when quota lookup fails.
+            get_usage_limits(&refreshed, &self.config, token, proxy).await.ok()
+        };
         Ok((refreshed, usage))
     }
 
-    pub(crate) async fn import_credential_with_metadata(self: &Arc<Self>, mut new_cred: KiroCredentials, proxy_auto_assigned: bool) -> anyhow::Result<CredentialImport> {
+    pub(crate) async fn import_credential_with_metadata(self: &Arc<Self>, mut new_cred: KiroCredentials, proxy_auto_assigned: bool, fetch_balance: bool) -> anyhow::Result<CredentialImport> {
         // 1. 基本验证
         new_cred.traffic.validate()?;
         if new_cred.is_api_key_credential() {
@@ -5009,9 +5022,13 @@ impl MultiTokenManager {
             new_cred.proxy_username = None;
             new_cred.proxy_password = None;
         }
-        let mut post_import = new_cred.clone();
-        let queued_static_ip = self.queue_static_ip_import(&mut post_import, false);
-        let static_reservation = if queued_static_ip {
+        let no_proxy_selected = new_cred.proxy_url.as_deref().is_none_or(|url| url.trim().is_empty());
+        let auto_static = no_proxy_selected && self.auto_static_ip_on_import(&new_cred);
+        let student_hint = AccountTier::detect(new_cred.subscription_title.as_deref()) == AccountTier::Student;
+        if no_proxy_selected && student_hint {
+            new_cred.proxy_url = Some(KiroCredentials::PROXY_DIRECT.into());
+        }
+        let static_reservation = if no_proxy_selected {
             self.prepare_normal_import(&new_cred)?
         } else {
             self.prepare_static_ip_with_proxy_origin(&mut new_cred, false)?
@@ -5019,7 +5036,7 @@ impl MultiTokenManager {
 
         // 3. 验证凭据有效性（API Key 无需网络刷新）
         let mut initial_usage = None;
-        let mut validated_cred = if new_cred.is_api_key_credential() {
+        let mut validated_cred = if new_cred.is_api_key_credential() && !(no_proxy_selected && fetch_balance) {
             new_cred.clone()
         } else {
             let effective_proxy = static_reservation.as_ref().map(|guard| &guard.proxy);
@@ -5028,17 +5045,28 @@ impl MultiTokenManager {
                 Some(self.prepare_proxy_use(&new_cred, effective_proxy).await?)
             } else { None };
             let network_proxy = domain_guard.as_ref().and_then(|guard| guard.proxy()).or(effective_proxy);
-            if queued_static_ip {
-                let (credentials, usage) = self.initialize_personal_import(&new_cred, network_proxy).await?;
-                initial_usage = Some(usage);
+            if no_proxy_selected {
+                let (credentials, usage) = self.initialize_default_route_import(&new_cred, network_proxy, auto_static).await?;
+                initial_usage = usage;
                 credentials
             } else {
                 retry_import_network("刷新 Token", || refresh_token(&new_cred, &self.config, network_proxy)).await?
             }
         };
-        if queued_static_ip {
-            new_cred.static_ip_required = true;
-            new_cred.proxy_url = None;
+        // Only choose a default for this new credential. A confirmed upstream title
+        // wins over an old export; explicit ordinary and exclusive proxies stay intact.
+        let title = initial_usage.as_ref().and_then(UsageLimitsResponse::subscription_title)
+            .filter(|title| !title.trim().is_empty())
+            .or(new_cred.subscription_title.as_deref());
+        let student_direct = no_proxy_selected && AccountTier::detect(title) == AccountTier::Student;
+        let queued_static_ip = auto_static && !student_direct;
+        if !fetch_balance && !auto_static && !student_direct {
+            // A non-Student ordinary import still follows its requested verification mode.
+            initial_usage = None;
+        }
+        if no_proxy_selected {
+            new_cred.static_ip_required = queued_static_ip;
+            new_cred.proxy_url = student_direct.then(|| KiroCredentials::PROXY_DIRECT.into());
             new_cred.proxy_username = None;
             new_cred.proxy_password = None;
         }
@@ -5087,7 +5115,7 @@ impl MultiTokenManager {
             validated_cred.subscription_title = new_cred.subscription_title;
         }
         if let Some(usage) = &initial_usage {
-            if let Some(title) = usage.subscription_title() {
+            if let Some(title) = usage.subscription_title().filter(|title| !title.trim().is_empty()) {
                 validated_cred.subscription_title = Some(title.to_string());
             }
             if validated_cred.email.as_deref().is_none_or(|s| s.is_empty()) {

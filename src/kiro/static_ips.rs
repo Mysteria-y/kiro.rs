@@ -528,20 +528,10 @@ impl MultiTokenManager {
         }
         next.entries.retain(|e| !ids.contains(&e.id)); store.save(next)
     }
-    /// Select the post-import policy; callers must initialize account metadata first.
-    /// Explicit ordinary proxies/direct and non-personal identities retain their import path.
-    pub(super) fn queue_static_ip_import(&self, cred: &mut KiroCredentials, proxy_auto_assigned: bool) -> bool {
+    /// Whether an import without an explicit route is subject to personal static-IP policy.
+    pub(super) fn auto_static_ip_on_import(&self, cred: &KiroCredentials) -> bool {
         let store = self.static_ips.lock();
-        let explicit = cred.proxy_url.as_deref().is_some_and(|url| !url.trim().is_empty());
-        if !store.inventory.auto_assign || !auto_eligible(&store.inventory, cred)
-            || (explicit && !proxy_auto_assigned) {
-            return false;
-        }
-        cred.static_ip_required = true;
-        cred.proxy_url = None;
-        cred.proxy_username = None;
-        cred.proxy_password = None;
-        true
+        store.inventory.auto_assign && auto_eligible(&store.inventory, cred)
     }
     pub(crate) fn is_waiting_static_ip(&self, id: u64) -> bool {
         self.entries.lock().iter().any(|e| e.id == id && waiting_for_static_ip(e))
@@ -2066,7 +2056,7 @@ async fn hostname_proxy_cannot_use_managed_ip_and_pins_all_addresses() {
     async fn initial_metadata_guard_blocks_allocation_until_cache_is_ready() {
         let m=manager(None,vec![]);m.static_ip_auto_assign(true).unwrap();
         m.static_ip_import(vec![input("192.0.2.10")]).unwrap();
-        let imported=m.import_credential_with_metadata(account("initializing"),false).await.unwrap();
+        let imported=m.import_credential_with_metadata(account("initializing"),false,false).await.unwrap();
         let id=imported.id;
         assert!(imported.usage.is_some());
         m.reconcile_static_ips().unwrap();
@@ -2079,16 +2069,96 @@ async fn hostname_proxy_cannot_use_managed_ip_and_pins_all_addresses() {
         assert!(!m.is_waiting_static_ip(id));
     }
 
+    #[test]
+    fn student_manual_proxy_uses_the_selected_endpoint_and_its_authentication() {
+        let m = manager(None, vec![]);
+        m.static_ip_auto_assign(true).unwrap();
+        let mut ip = input("192.0.2.10");
+        ip.username = Some("static-user".into());
+        ip.password = Some("static-password".into());
+        m.static_ip_import(vec![ip]).unwrap();
+
+        for (url, user, exclusive) in [
+            ("http://192.0.2.20:3000", "ordinary-user", false),
+            ("http://192.0.2.10:3000", "static-user", true),
+        ] {
+            let mut c = account("manual-student");
+            c.subscription_title = Some("KIRO STUDENT".into());
+            c.proxy_url = Some(url.into());
+            c.proxy_username = Some("ordinary-user".into());
+            c.proxy_password = Some("ordinary-password".into());
+            let reservation = m.prepare_static_ip_with_proxy_origin(&mut c, false).unwrap().unwrap();
+            assert_eq!(reservation.proxy.url, url);
+            assert_eq!(c.proxy_username.as_deref(), Some(user));
+            assert_eq!(c.proxy_password.as_deref(), Some(if exclusive { "static-password" } else { "ordinary-password" }));
+            assert_eq!(reservation.exclusive, exclusive);
+            assert_eq!(c.static_ip_required, exclusive);
+            validate_import_commit(&m.static_ips.lock(), &m.entries.lock(), &c, Some(&reservation)).unwrap();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn student_import_defaults_to_direct_and_preserves_owned_ips() {
+        let dir = temp_dir();
+        let path = dir.join("credentials.json");
+        let mut existing = account("existing-student");
+        existing.id = Some(1);
+        existing.subscription_title = Some("KIRO STUDENT".into());
+        let m = manager(Some(path.clone()), vec![existing]);
+        m.static_ip_import(vec![input("192.0.2.10")]).unwrap();
+        m.static_ip_bind(1, Some(1)).unwrap();
+        let global = ProxyConfig::new("http://192.0.2.90:3000");
+        *m.proxy.lock() = Some(global.clone());
+        *m.test_import_initializer.lock() = Some(Arc::new(|c, proxy| Box::pin(async move {
+            if c.subscription_title.as_deref() == Some("KIRO STUDENT") {
+                assert!(proxy.is_none());
+            }
+            Ok((c, serde_json::from_value(serde_json::json!({
+                "subscriptionInfo": {"subscriptionTitle": "KIRO STUDENT"}
+            })).unwrap()))
+        })));
+        for (index, (auto, hint, fallback)) in [
+            (false, None, false), (true, None, false),
+            (true, Some("KIRO PRO+"), true), (true, Some("KIRO STUDENT"), false)
+        ].into_iter().enumerate() {
+            m.static_ip_auto_assign(auto).unwrap();
+            let mut c = account(&format!("new-student-{index}"));
+            c.subscription_title = hint.map(str::to_owned);
+            if fallback {
+                c.proxy_url = Some("http://192.0.2.70:3000".into());
+                c.proxy_username = Some("pool-user".into());
+            }
+            let imported = m.import_credential_with_metadata(c, fallback, false).await.unwrap();
+            assert!(imported.usage.is_some() && imported.allocation_guard.is_none());
+            let saved = m.clone_credential(imported.id).unwrap();
+            assert!(saved.is_explicit_direct() && saved.effective_proxy(Some(&global)).is_none());
+            assert!(saved.proxy_username.is_none() && !saved.disabled && !saved.static_ip_required);
+            assert!(m.try_acquire_permit(imported.id).is_some());
+            // The first auto-enabled import sees no free IP; subsequent ones see one.
+            if index == 1 { m.static_ip_import(vec![input("192.0.2.11")]).unwrap(); }
+        }
+        let saved = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let reopened = manager(Some(path), saved);
+        let inventory = reopened.static_ip_list();
+        assert!(inventory.waiting_credential_ids.is_empty());
+        assert_eq!(inventory.entries[0].credential_ids, vec![1]);
+        assert!(inventory.entries[1].credential_ids.is_empty());
+        for id in 2..=5 {
+            assert!(reopened.clone_credential(id).unwrap().is_explicit_direct());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[tokio::test]
-    async fn initialization_uses_original_pool_proxy_then_discards_it_for_static_control() {
+    async fn automatic_pool_proxy_is_ignored_and_confirmed_pro_plus_uses_static_control() {
         let m=manager(None,vec![]);m.static_ip_auto_assign(true).unwrap();
         *m.test_import_initializer.lock()=Some(Arc::new(|c,p|Box::pin(async move {
-            assert_eq!(c.proxy_url.as_deref(),Some("http://192.0.2.20:3000"));
-            assert_eq!(p.unwrap().url,"http://192.0.2.20:3000");
+            assert!(c.is_explicit_direct());
+            assert!(p.is_none());
             assert!(!c.static_ip_required);
             Ok((c,serde_json::from_value(serde_json::json!({"subscriptionInfo":{"subscriptionTitle":"KIRO PRO+"}})).unwrap()))
         })));
-        let mut c=account("normal-first");c.proxy_url=Some("http://192.0.2.20:3000".into());
+        let mut c=account("normal-first");c.subscription_title=Some("KIRO STUDENT".into());c.proxy_url=Some("http://192.0.2.20:3000".into());
         let id=m.add_credential_with_proxy_origin(c,true).await.unwrap();
         assert!(m.is_waiting_static_ip(id));assert!(m.clone_credential(id).unwrap().proxy_url.is_none());
         m.static_ip_import(vec![input("192.0.2.10")]).unwrap();
@@ -2143,29 +2213,27 @@ async fn hostname_proxy_cannot_use_managed_ip_and_pins_all_addresses() {
     }
 
     #[test]
-    fn queue_policy_preserves_explicit_proxy_and_nonpersonal_imports() {
-        let m=manager(None,vec![]);
-        assert!(!m.queue_static_ip_import(&mut account("switch-off"),false));
+    fn auto_static_import_requires_an_enabled_personal_provider() {
+        let m = manager(None, vec![]);
+        assert!(!m.auto_static_ip_on_import(&account("switch-off")));
         m.static_ip_auto_assign(true).unwrap();
-        for url in ["direct","http://192.0.2.20:3000"] {
-            let mut c=account("explicit");c.proxy_url=Some(url.into());
-            assert!(!m.queue_static_ip_import(&mut c,false));
-            assert_eq!(c.proxy_url.as_deref(),Some(url));
+        assert!(m.auto_static_ip_on_import(&account("github")));
+        for provider in ["Enterprise", "unknown"] {
+            let mut c = account(provider);
+            c.provider = Some(provider.into());
+            c.auth_method = Some("idc".into());
+            assert!(!m.auto_static_ip_on_import(&c));
         }
-        let mut fallback=account("pool-fallback");fallback.proxy_url=Some("http://192.0.2.20:3000".into());
-        assert!(m.queue_static_ip_import(&mut fallback,true));
-        assert!(fallback.static_ip_required && fallback.proxy_url.is_none());
-        for provider in ["Enterprise","unknown"] {
-            let mut c=account(provider);c.provider=Some(provider.into());c.auth_method=Some("idc".into());
-            assert!(!m.queue_static_ip_import(&mut c,false));
-        }
-        let mut api=account("api");api.auth_method=Some("api_key".into());api.kiro_api_key=Some("fixture".into());
-        assert!(!m.queue_static_ip_import(&mut api,false));
-        let mut builder=account("builder");builder.provider=Some("BuilderId".into());builder.auth_method=Some("idc".into());
-        assert!(m.queue_static_ip_import(&mut builder,false));
-        m.static_ip_config(None,Some(vec!["github".into(),"google".into()])).unwrap();
-        let mut excluded=account("excluded-builder");excluded.provider=Some("BuilderId".into());excluded.auth_method=Some("idc".into());
-        assert!(!m.queue_static_ip_import(&mut excluded,false));
+        let mut api = account("api");
+        api.auth_method = Some("api_key".into());
+        api.kiro_api_key = Some("fixture".into());
+        assert!(!m.auto_static_ip_on_import(&api));
+        let mut builder = account("builder");
+        builder.provider = Some("BuilderId".into());
+        builder.auth_method = Some("idc".into());
+        assert!(m.auto_static_ip_on_import(&builder));
+        m.static_ip_config(None, Some(vec!["github".into(),"google".into()])).unwrap();
+        assert!(!m.auto_static_ip_on_import(&builder));
     }
 
 }

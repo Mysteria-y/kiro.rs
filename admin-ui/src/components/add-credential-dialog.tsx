@@ -499,7 +499,7 @@ function AddCredentialDialogInner({ open, onOpenChange, metadataSchema }: AddCre
               <label className="text-sm font-medium">代理配置</label>
               <Input
                 id="proxyUrl"
-                placeholder='代理 URL（留空使用全局配置，"direct" 不使用代理）'
+                placeholder='代理 URL（Student 留空直连）'
                 value={proxyUrl}
                 onChange={(e) => setProxyUrl(e.target.value)}
                 disabled={isPending}
@@ -531,7 +531,7 @@ function AddCredentialDialogInner({ open, onOpenChange, metadataSchema }: AddCre
                 />
               </div>
               <p className="text-xs text-muted-foreground">
-                留空使用全局代理。输入 "direct" 可显式不使用代理
+                Student 留空默认直连。其他账号按现有代理策略分配，输入 "direct" 可指定直连。
               </p>
             </div>
           </div>

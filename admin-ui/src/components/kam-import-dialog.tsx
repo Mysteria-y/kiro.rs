@@ -28,7 +28,14 @@ interface KamImportDialogProps {
 }
 
 // KAM 导出 JSON 中的账号结构
-interface KamAccount {
+interface KamProxy {
+  proxyUrl?: string
+  proxyUsername?: string
+  proxyPassword?: string
+  proxyAutoAssigned?: boolean
+}
+
+interface KamAccount extends KamProxy {
   subscriptionTitle?: string
   subscription?: { title?: string; type?: string }
   traffic?: Partial<CredentialTraffic>
@@ -36,7 +43,9 @@ interface KamAccount {
   userId?: string | null
   nickname?: string
   idp?: string
-  credentials: {
+  credentials: KamProxy & {
+    subscriptionTitle?: string
+    subscription?: { title?: string; type?: string }
     refreshToken: string
     accessToken?: string
     profileArn?: string
@@ -317,11 +326,16 @@ export function KamImportDialog({ open, onOpenChange }: KamImportDialogProps) {
           account.idp?.trim() ||
           (isExternalIdp ? 'AzureAD' : undefined)
 
+        const proxy = cred.proxyUrl?.trim() ? cred : account
         toImport.push({
           index: i,
           req: {
             refreshToken: token,
-            subscriptionTitle: importedSubscriptionTitle({ subscriptionTitle: account.subscriptionTitle, subscription: account.subscription }),
+            subscriptionTitle: importedSubscriptionTitle({ subscriptionTitle: account.subscriptionTitle, subscription: account.subscription }) ?? importedSubscriptionTitle({ subscriptionTitle: cred.subscriptionTitle, subscription: cred.subscription }),
+            proxyUrl: proxy.proxyUrl?.trim() || undefined,
+            proxyUsername: proxy.proxyUsername,
+            proxyPassword: proxy.proxyPassword,
+            proxyAutoAssigned: proxy.proxyAutoAssigned || undefined,
             accessToken: cred.accessToken?.trim() || undefined,
             profileArn: cred.profileArn?.trim() || undefined,
             expiresAt: normalizeExpiresAt(cred.expiresAt),
@@ -575,7 +589,7 @@ export function KamImportDialog({ open, onOpenChange }: KamImportDialogProps) {
           )}
 
           <p className="text-xs text-muted-foreground">
-            自动分配静态 IP 的个人账号先保存、不在导入时验活；无 IP 时保持未启用，获得 IP 后自动启用。
+            Student 未指定代理时直连，可手动指定代理。其他符合自动分配条件的个人账号在无空闲静态 IP 时等待。
           </p>
 
           {/* 导入进度和结果 */}

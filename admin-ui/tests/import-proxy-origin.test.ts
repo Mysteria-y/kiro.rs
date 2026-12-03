@@ -49,6 +49,17 @@ for(const proxyUrl of ['direct','http://127.0.0.8:3000']) test(`explicit ${proxy
  expect(captured[0]).toMatchObject({proxyUrl,proxyUsername:'user',proxyPassword:'pass'})
  expect(captured[0].proxyAutoAssigned).toBeUndefined()
 })
+test('Student imports retain a manually specified proxy in flat and nested exports', async () => {
+ const proxy = {proxyUrl:ordinary,proxyUsername:'fixture-user',proxyPassword:'fixture-pass'}
+ const student = {...personal(),subscriptionTitle:'KIRO STUDENT',...proxy}
+ for (const kind of ['batch','kam'] as const) {
+  for (const input of [student,{credentials:student},{...proxy,credentials:{...personal(),subscriptionTitle:'KIRO STUDENT'}}]) {
+   const {captured,errors}=await importRequests(kind,input)
+   expect(errors).toEqual([])
+   expect(captured[0]).toMatchObject({...proxy,subscriptionTitle:'KIRO STUDENT'})
+  }
+ }
+})
 test('KAM nested identities preserve provider and traffic with no implicit proxy',async()=>{
  const {captured,errors}=await importRequests('kam',{idp:'Google',credentials:{refreshToken:personal().refreshToken,authMethod:'social'},traffic:{rpm:0}})
  expect(errors).toEqual([]);expect(captured[0]).toMatchObject({provider:'Google',traffic:{rpm:0}})

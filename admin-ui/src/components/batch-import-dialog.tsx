@@ -54,6 +54,7 @@ interface CredentialInput {
   provider?: string
   endpoint?: string
   email?: string
+  proxyAutoAssigned?: boolean
   proxyUrl?: string
   proxyUsername?: string
   proxyPassword?: string
@@ -208,6 +209,7 @@ export function BatchImportDialog({ open, onOpenChange }: BatchImportDialogProps
               endpoint: cred.endpoint?.trim() || undefined,
               email: cred.email?.trim() || undefined,
               proxyUrl: cred.proxyUrl?.trim() || undefined,
+              proxyAutoAssigned: cred.proxyAutoAssigned || undefined,
               proxyUsername: cred.proxyUsername?.trim() || undefined,
               proxyPassword: cred.proxyPassword?.trim() || undefined,
               metadata,
@@ -269,6 +271,7 @@ export function BatchImportDialog({ open, onOpenChange }: BatchImportDialogProps
               endpoint: cred.endpoint?.trim() || undefined,
               email: cred.email?.trim() || undefined,
               proxyUrl: cred.proxyUrl?.trim() || undefined,
+              proxyAutoAssigned: cred.proxyAutoAssigned || undefined,
               proxyUsername: cred.proxyUsername?.trim() || undefined,
               proxyPassword: cred.proxyPassword?.trim() || undefined,
               metadata,
@@ -455,7 +458,7 @@ export function BatchImportDialog({ open, onOpenChange }: BatchImportDialogProps
               className="flex min-h-[200px] w-full rounded-xl border border-input bg-background/60 px-3.5 py-2.5 text-sm transition-[border-color,background-color,box-shadow] duration-150 ease-apple placeholder:text-muted-foreground/70 hover:border-border focus-visible:outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/30 focus-visible:bg-background disabled:cursor-not-allowed disabled:opacity-50 font-mono"
             />
             <p className="text-xs text-muted-foreground">
-              💡 "开始导入并验活"会校验余额、失败自动排除；"直接导入"只落库不验活（更快）。两种模式均支持中途"停止"。自动分配静态 IP 的个人账号先保存、不在导入时验活；无 IP 时保持未启用，获得 IP 后自动启用。
+              💡 "开始导入并验活"会校验余额、失败自动排除；"直接导入"只落库不验活（更快）。两种模式均支持中途"停止"。Student 未指定代理时直连，可手动指定代理。其他符合自动分配条件的个人账号在无空闲静态 IP 时等待。
             </p>
           </div>
 

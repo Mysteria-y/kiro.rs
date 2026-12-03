@@ -2113,7 +2113,7 @@ impl AdminService {
     /// All new-account entry points must retain the initial quota before IP allocation.
     async fn add_initialized_credential(&self, credential: KiroCredentials, proxy_auto_assigned: bool, fetch_balance: bool)
         -> Result<(u64, bool), AdminServiceError> {
-        let imported = self.token_manager.import_credential_with_metadata(credential, proxy_auto_assigned).await
+        let imported = self.token_manager.import_credential_with_metadata(credential, proxy_auto_assigned, fetch_balance).await
             .map_err(|e| self.classify_add_error(e))?;
         self.finish_credential_import(imported, fetch_balance).await
     }
